@@ -1,0 +1,615 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Drawing;
+using System.Net.NetworkInformation;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using System.Threading.Channels;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace V2Helper;
+
+public class AppConfig
+{
+    [JsonPropertyName("log_dir")] public string LogDir { get; set; } = @"D:\unfly\v2rayN\guiLogs";
+    [JsonPropertyName("log_prefix")] public string LogPrefix { get; set; } = "Vaccess_";
+    [JsonPropertyName("geosite_path")] public string GeositePath { get; set; } = @"D:\unfly\v2rayN\bin\geosite.dat";
+    [JsonPropertyName("geosite_tags")] public List<string> GeositeTags { get; set; } = ["CN", "APPLE-CN"];
+    [JsonPropertyName("proxy_host")] public string ProxyHost { get; set; } = "127.0.0.1";
+    [JsonPropertyName("proxy_port")] public int ProxyPort { get; set; } = 10808;
+    [JsonPropertyName("listen_host")] public string ListenHost { get; set; } = "127.0.0.1";
+    [JsonPropertyName("listen_port")] public int ListenPort { get; set; } = 18080;
+    [JsonPropertyName("tun_keywords")] public List<string> TunKeywords { get; set; } = ["tun", "wintun", "sing", "v2ray", "xray", "utun"];
+    [JsonPropertyName("open_browser_on_start")] public bool OpenBrowserOnStart { get; set; } = false;
+}
+
+public class RulesData
+{
+    [JsonPropertyName("force_proxy")] public List<string> ForceProxy { get; set; } = [];
+    [JsonPropertyName("force_direct")] public List<string> ForceDirect { get; set; } = [];
+}
+
+public record LogEntry(
+    [property: JsonPropertyName("time")] string Time,
+    [property: JsonPropertyName("proto")] string Proto,
+    [property: JsonPropertyName("host")] string Host,
+    [property: JsonPropertyName("port")] string Port,
+    [property: JsonPropertyName("inbound")] string Inbound,
+    [property: JsonPropertyName("outbound")] string Outbound);
+
+public class HelperState
+{
+    private const long MaxLogBytes = 10 * 1024 * 1024;
+    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
+
+    private static readonly Regex AccessRegex = new(
+        @"(?<time>\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+.*?accepted\s+(?:(?<proto>tcp|udp|https?):)?(?://)?(?<host>\[[0-9a-fA-F:]+\]|[a-zA-Z0-9\.\-]+)(?::(?<port>\d+))?(?:/\S*)?(?:\s+\[(?<inbound>[^\]]+?)\s*(?:->|>>)\s*(?<outbound>[^\]]+)\])?",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ErrorRegex = new(
+        @"(?<time>\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+.*?(?:taking detour \[(?<outbound>[^\]]+)\]|(?<default>default route))\s+for\s+\[(?<proto>tcp|udp):(?<host>\[[0-9a-fA-F:]+\]|[a-zA-Z0-9\.\-]+):(?<port>\d+)\]",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    public string BaseDir { get; }
+    public string ConfigPath => Path.Combine(BaseDir, "config.json");
+    public string RulesPath => Path.Combine(BaseDir, "rules.json");
+    public string UiIndexPath => Path.Combine(BaseDir, "ui", "index.html");
+
+    public AppConfig Cfg { get; }
+    public RulesData Rules { get; }
+    public int ChinaCount { get; }
+    private readonly int _bfM;
+    private readonly int _bfK;
+    private readonly string _bfB64;
+
+    private readonly object _lock = new();
+    public int PacVersion { get; private set; } = 1;
+    public string PacScript { get; private set; } = "";
+    public double PacSizeKb { get; private set; }
+    public bool ManualPaused { get; set; }
+    public bool TunActive { get; private set; }
+    public List<string> TunInterfaces { get; private set; } = [];
+    public List<string> ConnectedInterfaces { get; private set; } = [];
+    public string CurrentMode { get; private set; } = "INIT";
+    public string CurrentLogFile { get; private set; } = "";
+
+    private readonly Queue<LogEntry> _logs = new();
+    private readonly ConcurrentDictionary<Guid, Channel<LogEntry>> _subscribers = new();
+    public CancellationTokenSource Cts { get; } = new();
+
+    public string UiUrl => $"http://{Cfg.ListenHost}:{Cfg.ListenPort}/";
+    public string PacUrl => $"http://{Cfg.ListenHost}:{Cfg.ListenPort}/proxy.pac?v={PacVersion}";
+
+    public HelperState()
+    {
+        BaseDir = AppContext.BaseDirectory;
+        if (!File.Exists(ConfigPath))
+            File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new AppConfig(), JsonOpts));
+        Cfg = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(ConfigPath)) ?? new AppConfig();
+
+        if (!File.Exists(RulesPath))
+            File.WriteAllText(RulesPath, JsonSerializer.Serialize(new RulesData(), JsonOpts));
+        Rules = JsonSerializer.Deserialize<RulesData>(File.ReadAllText(RulesPath)) ?? new RulesData();
+
+        List<string> suffix = ["cn", "baidu.com", "qq.com", "taobao.com", "jd.com", "bilibili.com"];
+        List<string> full = [];
+        if (!string.IsNullOrWhiteSpace(Cfg.GeositePath) && File.Exists(Cfg.GeositePath))
+        {
+            try { (suffix, full) = GeoSiteAndBloom.ParseGeoSiteDat(Cfg.GeositePath, Cfg.GeositeTags); }
+            catch { }
+        }
+        ChinaCount = suffix.Count + full.Count;
+        (_bfM, _bfK, _bfB64) = GeoSiteAndBloom.BuildBloomFilter(suffix, full);
+        RebuildPac(applyRegistry: false);
+    }
+
+    public List<string> PhysicalInterfaces()
+    {
+        lock (_lock)
+        {
+            var tuns = new HashSet<string>(TunInterfaces);
+            return ConnectedInterfaces.Where(i => !tuns.Contains(i)).ToList();
+        }
+    }
+
+    public void RebuildPac(bool applyRegistry = true)
+    {
+        lock (_lock)
+        {
+            PacVersion++;
+            PacScript = GeoSiteAndBloom.BuildPacScript(
+                Cfg.ProxyHost, Cfg.ProxyPort, Rules.ForceProxy, Rules.ForceDirect, _bfM, _bfK, _bfB64);
+            PacSizeKb = Encoding.UTF8.GetByteCount(PacScript) / 1024.0;
+            if (applyRegistry && CurrentMode == "PAC")
+                SystemServices.SetSystemPac(PacUrl);
+        }
+    }
+
+    public void RefreshInterfacesAndSync(bool forceApply = false)
+    {
+        var connected = SystemServices.GetConnectedInterfaces();
+        var kws = Cfg.TunKeywords.Select(k => k.ToLowerInvariant()).ToList();
+        var tuns = connected.Where(n => kws.Any(k => n.ToLowerInvariant().Contains(k))).ToList();
+
+        lock (_lock)
+        {
+            ConnectedInterfaces = connected;
+            TunInterfaces = tuns;
+            TunActive = tuns.Count > 0;
+        }
+        SyncMode(forceApply);
+    }
+
+    public void SyncMode(bool forceApply = false)
+    {
+        lock (_lock)
+        {
+            string target = ManualPaused ? "PAUSED" : (TunActive ? "TUN" : "PAC");
+            if (target != CurrentMode || forceApply)
+            {
+                CurrentMode = target;
+                if (target == "PAC") SystemServices.SetSystemPac(PacUrl);
+                else SystemServices.ClearSystemPac();
+            }
+        }
+    }
+
+    private static string NormalizeDomain(string raw)
+    {
+        string s = raw.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(s)) return "";
+        if (s.Contains("://") && Uri.TryCreate(s, UriKind.Absolute, out var uri))
+            s = uri.Host;
+        else
+            s = s.Split('/')[0].Split(':')[0];
+        return s.Trim('.');
+    }
+
+    public (bool Ok, string Domain) AddRule(string listName, string rawDomain)
+    {
+        string dom = NormalizeDomain(rawDomain);
+        if (string.IsNullOrEmpty(dom) || (listName != "force_proxy" && listName != "force_direct"))
+            return (false, "无效的域名或规则类型");
+
+        lock (_lock)
+        {
+            var target = listName == "force_proxy" ? Rules.ForceProxy : Rules.ForceDirect;
+            var other = listName == "force_proxy" ? Rules.ForceDirect : Rules.ForceProxy;
+            other.Remove(dom);
+            if (!target.Contains(dom)) target.Insert(0, dom);
+            File.WriteAllText(RulesPath, JsonSerializer.Serialize(Rules, JsonOpts));
+            RebuildPac(applyRegistry: true);
+        }
+        return (true, dom);
+    }
+
+    public bool RemoveRule(string listName, string rawDomain)
+    {
+        string dom = NormalizeDomain(rawDomain);
+        if (listName != "force_proxy" && listName != "force_direct") return false;
+        lock (_lock)
+        {
+            var target = listName == "force_proxy" ? Rules.ForceProxy : Rules.ForceDirect;
+            if (!target.Remove(dom)) return false;
+            File.WriteAllText(RulesPath, JsonSerializer.Serialize(Rules, JsonOpts));
+            RebuildPac(applyRegistry: true);
+            return true;
+        }
+    }
+
+    public (Guid Id, List<LogEntry> Snapshot, Channel<LogEntry> Channel) SubscribeLogs()
+    {
+        var ch = Channel.CreateBounded<LogEntry>(new BoundedChannelOptions(200) { FullMode = BoundedChannelFullMode.DropOldest });
+        var id = Guid.NewGuid();
+        List<LogEntry> snap;
+        lock (_lock)
+        {
+            snap = _logs.ToList();
+            _subscribers[id] = ch;
+        }
+        return (id, snap, ch);
+    }
+
+    public void UnsubscribeLogs(Guid id) => _subscribers.TryRemove(id, out _);
+
+    private void PushLog(LogEntry entry)
+    {
+        lock (_lock)
+        {
+            _logs.Enqueue(entry);
+            while (_logs.Count > 500) _logs.Dequeue();
+        }
+        foreach (var ch in _subscribers.Values) ch.Writer.TryWrite(entry);
+    }
+
+    private static LogEntry? ParseLogLine(string line, bool isErrorLog)
+    {
+        if (isErrorLog)
+        {
+            var m = ErrorRegex.Match(line);
+            if (!m.Success) return null;
+            string outbound = m.Groups["outbound"].Success ? m.Groups["outbound"].Value.Trim() : "default";
+            return new LogEntry(
+                m.Groups["time"].Value.Split(' ')[^1],
+                m.Groups["proto"].Value.ToUpperInvariant(),
+                m.Groups["host"].Value.Trim('[', ']'),
+                m.Groups["port"].Value,
+                "tun",
+                outbound);
+        }
+        else
+        {
+            var m = AccessRegex.Match(line);
+            if (!m.Success) return null;
+            string proto = m.Groups["proto"].Success ? m.Groups["proto"].Value.ToUpperInvariant() : "HTTP";
+            string port = m.Groups["port"].Success ? m.Groups["port"].Value : (proto == "HTTPS" ? "443" : "80");
+            return new LogEntry(
+                m.Groups["time"].Value.Split(' ')[^1],
+                proto,
+                m.Groups["host"].Value.Trim('[', ']'),
+                port,
+                m.Groups["inbound"].Value.Trim(),
+                m.Groups["outbound"].Value.Trim());
+        }
+    }
+
+    public async Task RunLogTailLoopAsync()
+    {
+        string currentPath = "";
+        bool currentIsError = false;
+        FileStream? fs = null;
+        StreamReader? sr = null;
+
+        try
+        {
+            while (!Cts.Token.IsCancellationRequested)
+            {
+                bool wantError = TunActive;
+                string prefix = wantError ? "Verror_" : Cfg.LogPrefix;
+                string latest = "";
+                if (Directory.Exists(Cfg.LogDir))
+                {
+                    latest = Directory.GetFiles(Cfg.LogDir, $"{prefix}*.txt")
+                                      .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase)
+                                      .FirstOrDefault() ?? "";
+                }
+
+                if (!string.IsNullOrEmpty(latest) && (latest != currentPath || wantError != currentIsError))
+                {
+                    sr?.Dispose(); fs?.Dispose(); sr = null; fs = null;
+                    currentPath = latest;
+                    currentIsError = wantError;
+                    lock (_lock) CurrentLogFile = currentPath;
+                    try
+                    {
+                        fs = new FileStream(currentPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        sr = new StreamReader(fs, Encoding.UTF8);
+                        var tail = new Queue<string>();
+                        while (await sr.ReadLineAsync() is { } line)
+                        {
+                            tail.Enqueue(line);
+                            if (tail.Count > 100) tail.Dequeue();
+                        }
+                        foreach (var l in tail)
+                        {
+                            var item = ParseLogLine(l, currentIsError);
+                            if (item != null) PushLog(item);
+                        }
+                    }
+                    catch { sr?.Dispose(); fs?.Dispose(); sr = null; fs = null; }
+                }
+
+                if (fs != null && sr != null)
+                {
+                    try
+                    {
+                        long len = new FileInfo(currentPath).Length;
+                        if (len > MaxLogBytes)
+                        {
+                            try
+                            {
+                                using var tf = new FileStream(currentPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                                tf.SetLength(0);
+                                fs.Seek(0, SeekOrigin.Begin);
+                                sr.DiscardBufferedData();
+                                len = 0;
+                            }
+                            catch { }
+                        }
+                        if (len < fs.Position)
+                        {
+                            fs.Seek(0, SeekOrigin.Begin);
+                            sr.DiscardBufferedData();
+                        }
+                        while (await sr.ReadLineAsync() is { } line)
+                        {
+                            var item = ParseLogLine(line, currentIsError);
+                            if (item != null) PushLog(item);
+                        }
+                    }
+                    catch { sr?.Dispose(); fs?.Dispose(); sr = null; fs = null; currentPath = ""; }
+                }
+
+                await Task.Delay(350, Cts.Token);
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally { sr?.Dispose(); fs?.Dispose(); }
+    }
+
+    public object StatusDto()
+    {
+        lock (_lock)
+        {
+            return new
+            {
+                mode = CurrentMode,
+                manual_paused = ManualPaused,
+                tun_active = TunActive,
+                tun_interfaces = TunInterfaces,
+                connected_interfaces = ConnectedInterfaces,
+                pac_version = PacVersion,
+                pac_size_kb = Math.Round(PacSizeKb, 1),
+                pac_url = PacUrl,
+                log_file = string.IsNullOrEmpty(CurrentLogFile) ? "(未检测到日志)" : Path.GetFileName(CurrentLogFile)
+            };
+        }
+    }
+
+    public object RulesDto()
+    {
+        lock (_lock)
+        {
+            return new
+            {
+                force_proxy = Rules.ForceProxy.ToList(),
+                force_direct = Rules.ForceDirect.ToList(),
+                china_count = ChinaCount
+            };
+        }
+    }
+}
+
+public class MainForm : Form
+{
+    private readonly WebView2 _webView = new() { Dock = DockStyle.Fill };
+    private readonly string _url;
+    private bool _allowClose;
+
+    public MainForm(string url)
+    {
+        _url = url;
+        Text = "v2helper 控制台";
+        Width = 1120;
+        Height = 760;
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Color.FromArgb(15, 23, 42);
+        Controls.Add(_webView);
+        Load += async (_, _) =>
+        {
+            try
+            {
+                await _webView.EnsureCoreWebView2Async();
+                _webView.Source = new Uri(_url);
+            }
+            catch
+            {
+                Process.Start(new ProcessStartInfo(_url) { UseShellExecute = true });
+                Hide();
+            }
+        };
+    }
+
+    public void ForceClose()
+    {
+        _allowClose = true;
+        Close();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!_allowClose && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+        base.OnFormClosing(e);
+    }
+}
+
+internal static class Program
+{
+    [STAThread]
+    private static void Main()
+    {
+        using var mutex = new Mutex(true, @"Global\v2helper_single_instance", out bool createdNew);
+        if (!createdNew)
+        {
+            Process.Start(new ProcessStartInfo("http://127.0.0.1:18080/") { UseShellExecute = true });
+            return;
+        }
+
+        ApplicationConfiguration.Initialize();
+        var state = new HelperState();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => SystemServices.ClearSystemPac();
+
+        var builder = WebApplication.CreateBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls($"http://{state.Cfg.ListenHost}:{state.Cfg.ListenPort}");
+        var app = builder.Build();
+
+        MainForm? mainForm = null;
+        NotifyIcon? tray = null;
+
+        void ShutdownAll()
+        {
+            state.Cts.Cancel();
+            SystemServices.ClearSystemPac();
+            _ = app.StopAsync();
+            if (mainForm != null && !mainForm.IsDisposed)
+                mainForm.BeginInvoke(() => { tray?.Dispose(); mainForm.ForceClose(); Application.Exit(); });
+            else
+                Application.Exit();
+        }
+
+        app.MapGet("/", async ctx => await ServeIndex(ctx, state));
+        app.MapGet("/index.html", async ctx => await ServeIndex(ctx, state));
+        app.MapGet("/proxy.pac", async ctx =>
+        {
+            ctx.Response.ContentType = "application/x-ns-proxy-autoconfig; charset=utf-8";
+            ctx.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+            await ctx.Response.WriteAsync(state.PacScript);
+        });
+        app.MapGet("/api/status", () => Results.Json(state.StatusDto()));
+        app.MapGet("/api/rules", () => Results.Json(state.RulesDto()));
+        app.MapGet("/api/firewall", () => Results.Json(new
+        {
+            is_admin = SystemServices.IsAdmin(),
+            physical_interfaces = state.PhysicalInterfaces(),
+            rules = SystemServices.ListFirewallRules()
+        }));
+        app.MapGet("/api/processes", () => Results.Json(new { processes = SystemServices.ListRunningProcesses() }));
+        app.MapGet("/api/logs/stream", async ctx =>
+        {
+            ctx.Response.ContentType = "text/event-stream; charset=utf-8";
+            ctx.Response.Headers.CacheControl = "no-cache";
+            var (id, snap, ch) = state.SubscribeLogs();
+            try
+            {
+                foreach (var item in snap)
+                {
+                    await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(item)}\n\n", ctx.RequestAborted);
+                }
+                await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+                await foreach (var item in ch.Reader.ReadAllAsync(ctx.RequestAborted))
+                {
+                    await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(item)}\n\n", ctx.RequestAborted);
+                    await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+                }
+            }
+            catch { }
+            finally { state.UnsubscribeLogs(id); }
+        });
+
+        app.MapPost("/api/rules", async (HttpContext ctx) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(ctx.Request.Body);
+            var (ok, msg) = state.AddRule(body?.GetValueOrDefault("list") ?? "", body?.GetValueOrDefault("domain") ?? "");
+            return Results.Json(new { ok, domain = msg, pac_version = state.PacVersion }, statusCode: ok ? 200 : 400);
+        });
+        app.MapDelete("/api/rules", async (HttpContext ctx) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(ctx.Request.Body);
+            bool ok = state.RemoveRule(body?.GetValueOrDefault("list") ?? "", body?.GetValueOrDefault("domain") ?? "");
+            return Results.Json(new { ok, pac_version = state.PacVersion });
+        });
+        app.MapPost("/api/mode", async (HttpContext ctx) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<Dictionary<string, JsonElement>>(ctx.Request.Body);
+            state.ManualPaused = body != null && body.TryGetValue("paused", out var v) && v.GetBoolean();
+            state.SyncMode(forceApply: true);
+            return Results.Json(state.StatusDto());
+        });
+        app.MapPost("/api/firewall", async (HttpContext ctx) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonElement>(ctx.Request.Body);
+            string prog = body.TryGetProperty("program", out var p) ? p.GetString() ?? "" : "";
+            var nics = body.TryGetProperty("interfaces", out var i)
+                ? i.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x != "").ToList()
+                : [];
+            var (ok, msg) = SystemServices.AddFirewallRule(prog, nics);
+            return Results.Json(new { ok, message = msg }, statusCode: ok ? 200 : 400);
+        });
+        app.MapPut("/api/firewall", async (HttpContext ctx) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonElement>(ctx.Request.Body);
+            string name = body.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
+            bool enabled = body.TryGetProperty("enabled", out var e) && e.GetBoolean();
+            var (ok, msg) = SystemServices.ToggleFirewallRule(name, enabled);
+            return Results.Json(new { ok, message = msg }, statusCode: ok ? 200 : 400);
+        });
+        app.MapDelete("/api/firewall", async (HttpContext ctx) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(ctx.Request.Body);
+            var (ok, msg) = SystemServices.DeleteFirewallRule(body?.GetValueOrDefault("name") ?? "");
+            return Results.Json(new { ok, message = msg }, statusCode: ok ? 200 : 400);
+        });
+        app.MapPost("/api/shutdown", () =>
+        {
+            _ = Task.Delay(200).ContinueWith(_ => ShutdownAll());
+            return Results.Json(new { ok = true });
+        });
+
+        // 启动后台服务：Kestrel + 网卡事件监听 + 日志追踪
+        state.RefreshInterfacesAndSync(forceApply: true);
+        NetworkChange.NetworkAddressChanged += (_, _) => state.RefreshInterfacesAndSync();
+        _ = Task.Run(async () =>
+        {
+            while (!state.Cts.Token.IsCancellationRequested)
+            {
+                await Task.Delay(4000, state.Cts.Token).ContinueWith(_ => { });
+                if (!state.Cts.Token.IsCancellationRequested) state.RefreshInterfacesAndSync();
+            }
+        });
+        _ = Task.Run(() => state.RunLogTailLoopAsync());
+        _ = app.RunAsync(state.Cts.Token);
+
+        // 托盘图标 + WebView2 窗口
+        mainForm = new MainForm(state.UiUrl);
+        var menu = new ContextMenuStrip();
+        var openItem = new ToolStripMenuItem("打开控制台", null, (_, _) => { mainForm.Show(); mainForm.Activate(); });
+        var browserItem = new ToolStripMenuItem("在浏览器中打开", null, (_, _) => Process.Start(new ProcessStartInfo(state.UiUrl) { UseShellExecute = true }));
+        var pauseItem = new ToolStripMenuItem("暂停 PAC", null, (_, _) =>
+        {
+            state.ManualPaused = !state.ManualPaused;
+            state.SyncMode(forceApply: true);
+        });
+        menu.Opening += (_, _) => pauseItem.Text = state.ManualPaused ? "恢复自动 PAC" : "暂停 PAC";
+        var exitItem = new ToolStripMenuItem("安全退出", null, (_, _) => ShutdownAll());
+        menu.Items.AddRange([openItem, browserItem, pauseItem, new ToolStripSeparator(), exitItem]);
+
+        tray = new NotifyIcon
+        {
+            Icon = CreateTrayIcon(),
+            Text = "v2helper",
+            ContextMenuStrip = menu,
+            Visible = true
+        };
+        tray.DoubleClick += (_, _) => { mainForm.Show(); mainForm.Activate(); };
+
+        if (state.Cfg.OpenBrowserOnStart)
+            mainForm.Show();
+
+        Application.Run();
+        SystemServices.ClearSystemPac();
+    }
+
+    private static async Task ServeIndex(HttpContext ctx, HelperState state)
+    {
+        if (!File.Exists(state.UiIndexPath)) { ctx.Response.StatusCode = 404; return; }
+        ctx.Response.ContentType = "text/html; charset=utf-8";
+        ctx.Response.Headers.CacheControl = "no-store";
+        await ctx.Response.SendFileAsync(state.UiIndexPath);
+    }
+
+    private static Icon CreateTrayIcon()
+    {
+        using var bmp = new Bitmap(32, 32);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        using var bg = new SolidBrush(Color.FromArgb(15, 23, 42));
+        using var border = new Pen(Color.FromArgb(56, 189, 248), 2.5f);
+        using var vPen = new Pen(Color.FromArgb(34, 197, 94), 2.8f);
+        g.FillEllipse(bg, 2, 2, 28, 28);
+        g.DrawEllipse(border, 2, 2, 28, 28);
+        g.DrawLines(vPen, [new Point(9, 11), new Point(16, 23), new Point(23, 11)]);
+        return Icon.FromHandle(bmp.GetHicon());
+    }
+}
