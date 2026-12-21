@@ -5,14 +5,35 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json.Serialization;
 using Microsoft.Win32;
 
 namespace V2Helper;
+
+public record InterfaceInfo(string Name, string Description);
+
+public record BrowserInfo(
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("path")] string Path);
+
+public record FirewallRuleInfo(
+    string Name,
+    bool Enabled,
+    string Program,
+    List<string> Interfaces);
 
 public static class SystemServices
 {
     public const string FwPrefix = "V2Helper_NoPhysUDP_";
     private const string RegPath = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    private static readonly string[] IgnoreNicKeywords =
+    [
+        "wfp ", "qos packet scheduler", "lightweight filter", "filter driver",
+        "hyper-v virtual switch", "vswitch", "vethernet",
+        "virtual filtering platform", "npcap", "teredo",
+        "isatap", "6to4", "本地连接*", "local area connection*"
+    ];
 
     [DllImport("wininet.dll", SetLastError = true)]
     private static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
@@ -53,6 +74,75 @@ public static class SystemServices
         catch { }
     }
 
+    public static void OpenInBrowser(string url)
+    {
+        string[] chromeCandidates =
+        [
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Google\Chrome\Application\chrome.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Google\Chrome\Application\chrome.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Google\Chrome\Application\chrome.exe")
+        ];
+
+        string? chrome = chromeCandidates.FirstOrDefault(File.Exists);
+        if (!string.IsNullOrWhiteSpace(chrome))
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(chrome) { UseShellExecute = false };
+                psi.ArgumentList.Add(url);
+                Process.Start(psi);
+                return;
+            }
+            catch { }
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    public static List<BrowserInfo> DetectBrowsers()
+    {
+        string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+        (string Name, string[] Paths)[] candidates =
+        [
+            ("Chrome", [
+                Path.Combine(pf, @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(pf86, @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(local, @"Google\Chrome\Application\chrome.exe")
+            ]),
+            ("Edge", [
+                Path.Combine(pf86, @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(pf, @"Microsoft\Edge\Application\msedge.exe")
+            ]),
+            ("Brave", [
+                Path.Combine(pf, @"BraveSoftware\Brave-Browser\Application\brave.exe"),
+                Path.Combine(local, @"BraveSoftware\Brave-Browser\Application\brave.exe")
+            ]),
+            ("Firefox", [
+                Path.Combine(pf, @"Mozilla Firefox\firefox.exe"),
+                Path.Combine(pf86, @"Mozilla Firefox\firefox.exe")
+            ])
+        ];
+
+        var found = new List<BrowserInfo>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var (name, paths) in candidates)
+        {
+            string? hit = paths.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p));
+            if (hit != null && seen.Add(hit))
+                found.Add(new BrowserInfo(name, hit));
+        }
+
+        return found;
+    }
+
     public static string DetectV2RayNDir()
     {
         foreach (var p in Process.GetProcessesByName("v2rayN"))
@@ -72,28 +162,48 @@ public static class SystemServices
         return "";
     }
 
-    public static List<string> GetConnectedInterfaces()
+    public static List<InterfaceInfo> GetConnectedInterfaceInfos()
     {
         try
         {
-            string[] ignoreKeywords =
-            [
-                "wfp ", "qos packet scheduler", "lightweight filter", "filter driver",
-                "hyper-v virtual switch", "vswitch", "vethernet",
-                "virtual filtering platform", "npcap", "teredo",
-                "isatap", "6to4", "本地连接*", "local area connection*"
-            ];
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<InterfaceInfo>();
 
-            return NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n => n.OperationalStatus == OperationalStatus.Up &&
-                            n.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
-                            n.NetworkInterfaceType != NetworkInterfaceType.Tunnel)
-                .Select(n => n.Name)
-                .Where(name => !ignoreKeywords.Any(k => name.Contains(k, StringComparison.OrdinalIgnoreCase)))
-                .Distinct()
-                .ToList();
+            foreach (var n in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (n.OperationalStatus != OperationalStatus.Up) continue;
+                if (n.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    n.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                    continue;
+
+                string name = (n.Name ?? "").Trim();
+                string desc = (n.Description ?? "").Trim();
+                if (string.IsNullOrEmpty(name)) continue;
+
+                if (IgnoreNicKeywords.Any(k =>
+                        name.Contains(k, StringComparison.OrdinalIgnoreCase) ||
+                        desc.Contains(k, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
+                if (seen.Add(name))
+                    list.Add(new InterfaceInfo(name, desc));
+            }
+
+            return list;
         }
         catch { return []; }
+    }
+
+    public static bool IsTunInterface(InterfaceInfo info, IEnumerable<string> keywords)
+    {
+        foreach (var k in keywords)
+        {
+            if (string.IsNullOrWhiteSpace(k)) continue;
+            if (info.Name.Contains(k, StringComparison.OrdinalIgnoreCase) ||
+                info.Description.Contains(k, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
     }
 
     public static List<object> ListRunningProcesses()
@@ -151,9 +261,9 @@ public static class SystemServices
         return ifaces;
     }
 
-    public static List<object> ListFirewallRules()
+    public static List<FirewallRuleInfo> ListFirewallRules()
     {
-        var result = new List<object>();
+        var result = new List<FirewallRuleInfo>();
         try
         {
             Type? policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
@@ -164,13 +274,11 @@ public static class SystemServices
                 string name = rule.Name ?? "";
                 if (!name.StartsWith(FwPrefix, StringComparison.OrdinalIgnoreCase)) continue;
                 var ifaces = ExtractComInterfaces((object?)rule.Interfaces);
-                result.Add(new
-                {
+                result.Add(new FirewallRuleInfo(
                     name,
-                    enabled = (bool)rule.Enabled,
-                    program = (string)(rule.ApplicationName ?? ""),
-                    interfaces = ifaces
-                });
+                    (bool)rule.Enabled,
+                    (string)(rule.ApplicationName ?? ""),
+                    ifaces));
             }
         }
         catch { }
@@ -192,15 +300,22 @@ public static class SystemServices
         };
         using var proc = Process.Start(psi) ?? throw new Exception(L10n.T("无法启动提权进程", "Failed to start elevated process."));
         proc.WaitForExit(20000);
-        if (proc.ExitCode != 0) throw new Exception(L10n.T($"PowerShell 退出码: {proc.ExitCode}", $"PowerShell exited with code: {proc.ExitCode}"));
+        if (proc.ExitCode != 0)
+            throw new Exception(L10n.T($"PowerShell 退出码: {proc.ExitCode}", $"PowerShell exited with code: {proc.ExitCode}"));
     }
 
-    public static (bool Ok, string Message) AddFirewallRule(string programPath, List<string> interfaces)
+    public static (bool Ok, string Message) AddFirewallRule(string programPath, List<string> interfaces, bool enabled = true)
     {
         string prog = programPath.Trim().Trim('"', '\'');
         if (string.IsNullOrWhiteSpace(prog) || !prog.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             return (false, L10n.T("请输入有效的 .exe 程序路径", "Please enter a valid .exe program path."));
-        if (interfaces.Count == 0)
+
+        var cleanIfaces = interfaces
+            .Where(s => !string.IsNullOrWhiteSpace(s) && !s.Equals("Any", StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (cleanIfaces.Count == 0)
             return (false, L10n.T("请至少选择一个物理网卡", "Please select at least one physical NIC."));
 
         string exeName = Path.GetFileNameWithoutExtension(prog);
@@ -219,18 +334,19 @@ public static class SystemServices
                 rule.Action = 0;    // Block
                 rule.Protocol = 17; // UDP
                 rule.ApplicationName = prog;
-                rule.Interfaces = interfaces.Cast<object>().ToArray();
+                rule.Interfaces = cleanIfaces.Cast<object>().ToArray();
                 rule.Profiles = 0x7fffffff; // All
-                rule.Enabled = true;
+                rule.Enabled = enabled;
                 policy.Rules.Add(rule);
             }
             else
             {
-                string ifArr = "@(" + string.Join(",", interfaces.Select(PsQuote)) + ")";
+                string ifArr = "@(" + string.Join(",", cleanIfaces.Select(PsQuote)) + ")";
+                string enVal = enabled ? "True" : "False";
                 string ps =
                     $"Remove-NetFirewallRule -DisplayName {PsQuote(ruleName)} -ErrorAction SilentlyContinue; " +
                     $"New-NetFirewallRule -DisplayName {PsQuote(ruleName)} -Direction Outbound -Action Block -Protocol UDP " +
-                    $"-Program {PsQuote(prog)} -InterfaceAlias {ifArr} -Profile Any | Out-Null";
+                    $"-Enabled {enVal} -Program {PsQuote(prog)} -InterfaceAlias {ifArr} -Profile Any | Out-Null";
                 RunElevatedPowerShell(ps);
             }
             return (true, ruleName);
@@ -263,6 +379,51 @@ public static class SystemServices
         catch (Exception ex) { return (false, ex.Message); }
     }
 
+    public static (bool Ok, List<string> UpdatedRules) SetFirewallRulesEnabled(
+        IEnumerable<string> ruleNames, bool enabled, bool allowUac = false)
+    {
+        var valid = ruleNames
+            .Where(n => !string.IsNullOrWhiteSpace(n) && n.StartsWith(FwPrefix, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (valid.Count == 0) return (true, []);
+        if (!allowUac && !IsAdmin()) return (false, []);
+
+        try
+        {
+            if (IsAdmin())
+            {
+                var updated = new List<string>();
+                dynamic policy = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2")!)!;
+                foreach (var name in valid)
+                {
+                    try
+                    {
+                        dynamic rule = policy.Rules.Item(name);
+                        if ((bool)rule.Enabled != enabled)
+                            rule.Enabled = enabled;
+                        updated.Add(name);
+                    }
+                    catch { }
+                }
+                return (true, updated);
+            }
+            else
+            {
+                string val = enabled ? "True" : "False";
+                string ps = string.Join("; ",
+                    valid.Select(n => $"Set-NetFirewallRule -DisplayName {PsQuote(n)} -Enabled {val} -ErrorAction SilentlyContinue"));
+                RunElevatedPowerShell(ps);
+                return (true, valid);
+            }
+        }
+        catch
+        {
+            return (false, []);
+        }
+    }
+
     public static (bool Ok, string Message) DeleteFirewallRule(string ruleName)
     {
         if (!ruleName.StartsWith(FwPrefix, StringComparison.OrdinalIgnoreCase))
@@ -283,58 +444,111 @@ public static class SystemServices
         catch (Exception ex) { return (false, ex.Message); }
     }
 
+    /// <summary>
+    /// 将缺失的在线物理网卡并入现有 V2Helper_NoPhysUDP_* 规则：
+    /// 1) 保留暂时离线的历史物理网卡（不洗掉），只剔除 TUN 网卡和 Any；
+    /// 2) 管理员模式下原地更新 COM rule.Interfaces，保留每条规则原有的 Enabled 状态。
+    /// </summary>
     public static (List<string> AddedRules, List<string> Programs) SyncNewInterfacesToExistingRules(
         IEnumerable<string> newInterfaces,
-        IEnumerable<string> allPhysicalInterfaces)
+        IEnumerable<string> tunInterfaces,
+        IEnumerable<string> tunKeywords,
+        bool allowUac = false)
     {
         var addedRules = new List<string>();
         var touchedPrograms = new List<string>();
 
         var newList = newInterfaces
-            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Where(s => !string.IsNullOrWhiteSpace(s) && !s.Equals("Any", StringComparison.OrdinalIgnoreCase))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         if (newList.Count == 0) return (addedRules, touchedPrograms);
+        if (!allowUac && !IsAdmin()) return (addedRules, touchedPrograms);
 
-        var physSet = new HashSet<string>(
-            allPhysicalInterfaces.Where(s => !string.IsNullOrWhiteSpace(s)),
+        var tunSet = new HashSet<string>(
+            tunInterfaces.Where(s => !string.IsNullOrWhiteSpace(s)),
             StringComparer.OrdinalIgnoreCase);
+        var kwList = tunKeywords.Where(k => !string.IsNullOrWhiteSpace(k)).ToList();
 
         var existingRules = ListFirewallRules();
-        var byProgram = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        if (existingRules.Count == 0) return (addedRules, touchedPrograms);
 
-        foreach (dynamic rule in existingRules)
+        var updates = new List<(FirewallRuleInfo Rule, List<string> MergedIfaces)>();
+        foreach (var r in existingRules)
         {
-            string prog = (string)(rule.program ?? "");
-            if (string.IsNullOrWhiteSpace(prog)) continue;
-            if (!byProgram.TryGetValue(prog, out var ifSet))
+            if (string.IsNullOrWhiteSpace(r.Program)) continue;
+
+            var mergedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var nic in r.Interfaces)
             {
-                ifSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                byProgram[prog] = ifSet;
+                if (string.IsNullOrWhiteSpace(nic)) continue;
+                if (nic.Equals("Any", StringComparison.OrdinalIgnoreCase)) continue;
+                if (tunSet.Contains(nic)) continue;
+                if (kwList.Any(k => nic.Contains(k, StringComparison.OrdinalIgnoreCase))) continue;
+                mergedSet.Add(nic);
             }
-            if (rule.interfaces is IEnumerable ifList)
-            {
-                foreach (var item in ifList)
-                {
-                    string? nic = item?.ToString();
-                    if (!string.IsNullOrWhiteSpace(nic) && physSet.Contains(nic))
-                        ifSet.Add(nic);
-                }
-            }
+
+            int beforeCount = mergedSet.Count;
+            foreach (var nic in newList) mergedSet.Add(nic);
+            if (mergedSet.Count == beforeCount || mergedSet.Count == 0) continue;
+
+            var merged = mergedSet.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+            updates.Add((r, merged));
         }
 
-        foreach (var (prog, ifSet) in byProgram)
-        {
-            int beforeCount = ifSet.Count;
-            foreach (var nic in newList) ifSet.Add(nic);
-            if (ifSet.Count == beforeCount) continue;
+        if (updates.Count == 0) return (addedRules, touchedPrograms);
 
-            var (ok, ruleName) = AddFirewallRule(prog, ifSet.ToList());
-            if (ok)
+        if (IsAdmin())
+        {
+            try
             {
-                addedRules.Add(ruleName);
-                touchedPrograms.Add(Path.GetFileName(prog));
+                dynamic policy = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2")!)!;
+                foreach (var (r, merged) in updates)
+                {
+                    bool updated = false;
+                    try
+                    {
+                        dynamic comRule = policy.Rules.Item(r.Name);
+                        comRule.Interfaces = merged.Cast<object>().ToArray();
+                        updated = true;
+                    }
+                    catch
+                    {
+                        var (ok, _) = AddFirewallRule(r.Program, merged, r.Enabled);
+                        updated = ok;
+                    }
+
+                    if (updated)
+                    {
+                        addedRules.Add(r.Name);
+                        touchedPrograms.Add(Path.GetFileName(r.Program));
+                    }
+                }
             }
+            catch { }
+        }
+        else if (allowUac)
+        {
+            var cmds = new List<string>();
+            foreach (var (r, merged) in updates)
+            {
+                string ifArr = "@(" + string.Join(",", merged.Select(PsQuote)) + ")";
+                string enVal = r.Enabled ? "True" : "False";
+                cmds.Add(
+                    $"Remove-NetFirewallRule -DisplayName {PsQuote(r.Name)} -ErrorAction SilentlyContinue; " +
+                    $"New-NetFirewallRule -DisplayName {PsQuote(r.Name)} -Direction Outbound -Action Block -Protocol UDP " +
+                    $"-Enabled {enVal} -Program {PsQuote(r.Program)} -InterfaceAlias {ifArr} -Profile Any | Out-Null");
+            }
+            try
+            {
+                RunElevatedPowerShell(string.Join("; ", cmds));
+                foreach (var (r, _) in updates)
+                {
+                    addedRules.Add(r.Name);
+                    touchedPrograms.Add(Path.GetFileName(r.Program));
+                }
+            }
+            catch { }
         }
 
         return (addedRules, touchedPrograms);

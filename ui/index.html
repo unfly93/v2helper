@@ -222,8 +222,63 @@
     color: var(--text); font-family: Consolas, monospace; font-size: 11.5px;
   }
 
+  .notice-banner {
+    display: none;
+    align-items: center;
+    gap: 10px;
+    justify-content: space-between;
+  }
+  .notice-banner.show { display: flex; }
+  .notice-text { flex: 1; min-width: 0; }
+  .notice-close {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 14px;
+    padding: 2px 6px;
+    line-height: 1;
+  }
+  .notice-close:hover { color: var(--text); background: rgba(255,255,255,.06); }
+
   .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .bar input[type="text"] { flex: 1; min-width: 200px; }
+
+  .fw-auto-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .fw-auto-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--text);
+    user-select: none;
+  }
+  .fw-delay-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .fw-delay-wrap select {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+  .quick-browsers {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .quick-browsers button {
+    padding: 4px 10px;
+    font-size: 11.5px;
+  }
 
   .recent-strip {
     display: flex;
@@ -341,6 +396,7 @@
   <div class="status-card">
     <span id="modeBadge" class="badge badge-PAC">连接中...</span>
     <div id="pacInfo" class="meta">PAC v-</div>
+    <div id="udpLinkInfo" class="meta">UDP: -</div>
     <div id="nicInfo" class="meta">-</div>
     <div id="logFile" class="meta">-</div>
   </div>
@@ -445,10 +501,40 @@
       <button onclick="loadProcesses()" data-i18n="refreshProc">刷新进程</button>
       <button onclick="loadFirewall()" data-i18n="refreshRules">刷新规则</button>
     </div>
+
     <div class="hint hint-amber" data-i18n-html="fwHint"></div>
-    <div id="fwNoticeBanner" class="hint hint-blue" style="display:none;"></div>
+
+    <div id="fwNoticeBanner" class="hint hint-blue notice-banner">
+      <span id="fwNoticeText" class="notice-text"></span>
+      <button class="notice-close" onclick="dismissFwNotices()" title="Close">×</button>
+    </div>
+
+    <!-- TUN 联动放行控制卡 -->
+    <div class="card" style="padding:11px 14px;gap:8px;">
+      <div class="fw-auto-row">
+        <label class="fw-auto-toggle">
+          <input id="autoToggleUdpCb" type="checkbox" onchange="updateAutoToggleUdp()" />
+          <span data-i18n="fwAutoToggleLabel">TUN 开启时自动暂停物理网卡 UDP 拦截（关 TUN 立即恢复）</span>
+        </label>
+        <div class="fw-delay-wrap">
+          <span data-i18n="fwDelayLabel">开 TUN 确认延迟：</span>
+          <select id="tunDelaySelect" onchange="updateAutoToggleUdp()">
+            <option value="1500">1.5 s</option>
+            <option value="2500">2.5 s</option>
+            <option value="4000">4.0 s</option>
+            <option value="6000">6.0 s</option>
+            <option value="8000">8.0 s</option>
+          </select>
+        </div>
+        <span id="fwAutoStateTag" class="tag">-</span>
+      </div>
+      <div class="meta" data-i18n="fwAutoToggleDesc"></div>
+    </div>
+
+    <!-- 添加规则卡片 -->
     <div class="card">
       <div id="physNicBox" class="nic-checks meta" data-i18n="loadingNics">物理网卡加载中...</div>
+      <div id="quickBrowsersRow" class="quick-browsers" style="display:none;"></div>
       <div class="bar">
         <select id="procSelect" style="max-width:250px;" onchange="onSelectProc()">
           <option value="">--</option>
@@ -457,6 +543,7 @@
         <button id="addFwBtn" class="btn-danger" onclick="addFirewallRule()" data-i18n="addFwBtn">+ 拦截物理网卡 UDP</button>
       </div>
     </div>
+
     <div class="card card-grow" style="padding:6px 10px;">
       <div id="fwList" class="list"></div>
     </div>
@@ -504,6 +591,11 @@ const I18N = {
     modePAC: "PAC 分流中",
     modeTUN: "TUN 已接管",
     modePAUSED: "已暂停 (直连)",
+    udpSideLabel: "UDP",
+    udpSideBypassed: "TUN 自动放行中",
+    udpSidePending: "TUN 确认延迟中...",
+    udpSideGuard: "物理网卡防漏中",
+    udpSideManual: "仅手动控制",
     connectedNics: "网卡",
     none: "无",
     logLabel: "日志",
@@ -526,10 +618,10 @@ const I18N = {
     saveFail: "保存失败",
     guideSummary: "v2rayN 前置检查与使用说明",
     guide1: "<strong>v2rayN 系统代理设置</strong>：请保持为 <code>不改变系统代理</code>，将系统 PAC 控制权完全交给本工具，避免切节点时覆盖注册表。",
-    guide2: "<strong>模式自动联动</strong>：日常关闭 TUN 时由本工具提供本地 PAC 分流；开启 v2rayN 的 TUN 模式时，本工具会自动清空系统 PAC 退让，避免双重代理。",
+    guide2: "<strong>模式自动联动</strong>：日常关闭 TUN 时由本工具提供本地 PAC 分流并拦截物理网卡 UDP；开启 v2rayN 的 TUN 模式时，自动清空系统 PAC，并在延迟确认后放行 UDP 规则，由 TUN 接管国内外 UDP。",
     guide3: "<strong>浏览器扩展</strong>：ZeroOmega 等代理扩展建议禁用或切为「系统代理」；配置好物理网卡 UDP 防火墙后，也可停用 WebRTC 限制扩展。",
     guide4: "<strong>TUN 实时域名调试</strong>：需在 v2rayN 中将 Core 日志等级设为 <code>info</code>，并在 TUN 设置中开启「流量探测 (Sniffing)」，即可自动从 <code>Verror_*.txt</code> 读取嗅探域名。",
-    guide5: "<strong>安全退出</strong>：关闭工具时请通过托盘右键或左下角「安全退出」，会自动清理 Windows 系统 PAC 注册表残留。",
+    guide5: "<strong>安全退出</strong>：关闭工具时请通过托盘右键或左下角「安全退出」，会自动清理系统 PAC 并恢复因 TUN 临时暂停的 UDP 防火墙规则。",
     manualPlaceholder: "粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名...",
     btnForceProxy: "+ 强制代理",
     btnForceDirect: "+ 强制直连",
@@ -560,6 +652,15 @@ const I18N = {
     refreshProc: "刷新进程",
     refreshRules: "刷新规则",
     fwHint: "支持任意程序（Chrome、Edge、桌面客户端等）。规则仅拦截所选<strong>物理网卡</strong>的出站 UDP（防 WebRTC / QUIC 泄露），<strong>不影响 TUN 虚拟网卡</strong>；所有规则均带 <code>V2Helper_NoPhysUDP_</code> 前缀，可随时停用或删除。",
+    fwAutoToggleLabel: "TUN 开启时自动暂停物理网卡 UDP 拦截（关 TUN 立即恢复）",
+    fwDelayLabel: "开 TUN 确认延迟：",
+    fwAutoToggleDesc: "开 TUN 稳定满确认延迟后自动暂停当前启用的规则，确保国内外 UDP 正常；关 TUN、关闭此开关或安全退出时 0 延迟立即恢复拦截（不影响已手动停用的规则）。",
+    fwAutoStateOff: "联动已关闭",
+    fwAutoStateStandby: "联动待机中（关 TUN 拦截）",
+    fwAutoStatePending: "TUN 稳定确认中...",
+    fwAutoStateBypassed: "TUN 自动放行中",
+    fwQuickBrowsers: "快捷添加浏览器：",
+    fwBrowserAdded: "已添加",
     loadingNics: "物理网卡加载中...",
     noPhysNics: "未检测到已连接的物理网卡",
     targetNics: "作用物理网卡：",
@@ -571,14 +672,17 @@ const I18N = {
     processing: "处理中...",
     fwEmpty: "暂无防漏规则。选择任意程序并点击「+ 拦截物理网卡 UDP」即可添加。",
     fwBlocking: "拦截中",
-    fwDisabled: "已停用",
+    fwAutoPaused: "TUN 放行中",
+    fwAutoPausedTitle: "因开启 TUN 已自动暂停，关闭 TUN 后将立即恢复拦截",
+    fwDisabled: "已手动停用",
     fwDisable: "停用",
     fwEnable: "启用",
+    fwRestoreNow: "立即恢复拦截",
     fwDelete: "删除",
     fwNeedProg: "请先选择进程或粘贴 .exe 完整路径",
     fwNeedNic: "请至少勾选一个物理网卡",
     fwAddFail: "添加失败",
-    shutdownMsg: "v2helper 已安全退出并清理系统 PAC。"
+    shutdownMsg: "v2helper 已安全退出，已清理系统 PAC 并恢复托管防火墙规则。"
   },
   en: {
     htmlLang: "en",
@@ -591,6 +695,11 @@ const I18N = {
     modePAC: "PAC Active",
     modeTUN: "TUN Active",
     modePAUSED: "Paused (Direct)",
+    udpSideLabel: "UDP",
+    udpSideBypassed: "TUN Auto-Allowed",
+    udpSidePending: "TUN Delay Confirm...",
+    udpSideGuard: "Phys-NIC Guard",
+    udpSideManual: "Manual Only",
     connectedNics: "NICs",
     none: "None",
     logLabel: "Log",
@@ -613,10 +722,10 @@ const I18N = {
     saveFail: "Failed to save",
     guideSummary: "v2rayN Checklist & Usage Guide",
     guide1: "<strong>v2rayN System Proxy</strong>: Keep it set to <code>Do not change system proxy</code> so v2helper owns the system PAC registry without conflicts.",
-    guide2: "<strong>Auto Mode Switching</strong>: Uses local PAC when TUN is off; automatically clears system PAC when v2rayN TUN is turned on to avoid double proxying.",
+    guide2: "<strong>Auto Mode Switching</strong>: Uses local PAC and blocks physical-NIC UDP when TUN is off; clears system PAC and auto-pauses managed UDP rules after a stability delay when TUN is on.",
     guide3: "<strong>Browser Extensions</strong>: Disable or switch proxy extensions like ZeroOmega to System Proxy. Once physical UDP firewall rules are active, WebRTC limiter extensions can also be turned off.",
     guide4: "<strong>TUN Live Domain Debugging</strong>: Set Core log level to <code>info</code> and enable Traffic Sniffing in v2rayN TUN settings to read sniffed domains from <code>Verror_*.txt</code>.",
-    guide5: "<strong>Safe Exit</strong>: Always exit via the tray menu or \"Safe Exit\" button so Windows <code>AutoConfigURL</code> registry entries are cleaned up automatically.",
+    guide5: "<strong>Safe Exit</strong>: Always exit via the tray menu or \"Safe Exit\" button so Windows <code>AutoConfigURL</code> is cleared and any TUN-paused UDP firewall rules are restored automatically.",
     manualPlaceholder: "Paste any URL or domain (e.g. https://sub.example.com/path)...",
     btnForceProxy: "+ Force Proxy",
     btnForceDirect: "+ Force Direct",
@@ -647,6 +756,15 @@ const I18N = {
     refreshProc: "Refresh Processes",
     refreshRules: "Refresh Rules",
     fwHint: "Works with any app (Chrome, Edge, desktop clients, etc.). Blocks outbound UDP only on selected <strong>physical NICs</strong> (blocks WebRTC / QUIC leaks) without affecting <strong>TUN virtual adapters</strong>. Rules use the <code>V2Helper_NoPhysUDP_</code> prefix.",
+    fwAutoToggleLabel: "Auto-pause physical-NIC UDP block when TUN is ON (instant restore when OFF)",
+    fwDelayLabel: "TUN confirm delay:",
+    fwAutoToggleDesc: "After TUN stays up for the delay window, currently enabled rules are auto-paused so domestic & foreign UDP work via TUN. Turning TUN off, disabling this switch, or safe-exiting restores them immediately (manually disabled rules stay untouched).",
+    fwAutoStateOff: "Auto-Link Off",
+    fwAutoStateStandby: "Standby (Blocking on PAC)",
+    fwAutoStatePending: "Confirming TUN...",
+    fwAutoStateBypassed: "TUN Auto-Allowed",
+    fwQuickBrowsers: "Quick-add browser:",
+    fwBrowserAdded: "Added",
     loadingNics: "Loading physical NICs...",
     noPhysNics: "No connected physical NICs detected",
     targetNics: "Target physical NICs:",
@@ -658,14 +776,17 @@ const I18N = {
     processing: "Applying...",
     fwEmpty: "No firewall rules yet. Pick any program and click \"+ Block Physical UDP\" to add one.",
     fwBlocking: "Blocking",
-    fwDisabled: "Disabled",
+    fwAutoPaused: "TUN Allowed",
+    fwAutoPausedTitle: "Auto-paused while TUN is active; restores immediately when TUN stops",
+    fwDisabled: "Manually Disabled",
     fwDisable: "Disable",
     fwEnable: "Enable",
+    fwRestoreNow: "Restore Block",
     fwDelete: "Delete",
     fwNeedProg: "Please select a process or paste an .exe path first.",
     fwNeedNic: "Please check at least one physical NIC.",
     fwAddFail: "Failed to add rule",
-    shutdownMsg: "v2helper exited safely and cleared system PAC settings."
+    shutdownMsg: "v2helper exited safely, cleared system PAC, and restored managed firewall rules."
   }
 };
 
@@ -680,6 +801,7 @@ let cfgData = null;
 let rulesData = { force_proxy: [], force_direct: [], china_count: 0 };
 let recentRules = [];
 let fwData = null;
+let activeFwNotices = [];
 let procState = "loading";
 let procList = [];
 let knownNics = new Set();
@@ -687,7 +809,8 @@ let selectedNics = new Set();
 let hostMap = new Map();
 let isSavingCfg = false;
 let isAddingFw = false;
-let lastNicKey = "";
+let isUpdatingAutoToggle = false;
+let lastFwSyncKey = "";
 let firewallInitialized = false;
 
 const MULTI_TLD = new Set(["com.cn","net.cn","org.cn","gov.cn","co.jp","co.uk","com.hk","com.tw"]);
@@ -718,6 +841,9 @@ function switchTab(tab) {
     if (manual && quick && !manual.value.trim() && quick.value.trim()) {
       manual.value = quick.value.trim();
     }
+  }
+  if (tab === "firewall") {
+    loadFirewall();
   }
 }
 
@@ -872,6 +998,57 @@ async function saveV2Dir() {
   }
 }
 
+function renderAutoToggleBannerState() {
+  const autoOn = statusData.auto_toggle_udp_with_tun ?? fwData?.auto_toggle_udp_with_tun ?? true;
+  const pending = !!statusData.tun_udp_pending_allow;
+  const paused = !!(statusData.udp_auto_paused ?? fwData?.udp_auto_paused);
+  const tunActive = !!statusData.tun_active;
+
+  // 左侧状态栏 UDP 联动摘要
+  const udpSide = document.getElementById("udpLinkInfo");
+  if (udpSide) {
+    let txt = t("udpSideManual");
+    let color = "var(--muted)";
+    if (!autoOn) {
+      txt = t("udpSideManual");
+    } else if (paused) {
+      txt = t("udpSideBypassed");
+      color = "var(--blue)";
+    } else if (pending) {
+      txt = t("udpSidePending");
+      color = "var(--amber)";
+    } else if (tunActive) {
+      txt = t("udpSideBypassed");
+      color = "var(--blue)";
+    } else {
+      txt = t("udpSideGuard");
+      color = "var(--green)";
+    }
+    udpSide.innerHTML = `${escHtml(t("udpSideLabel"))}: <span style="color:${color};font-weight:600;">${escHtml(txt)}</span>`;
+  }
+
+  // 防火墙页状态徽章
+  const tag = document.getElementById("fwAutoStateTag");
+  if (tag) {
+    if (!autoOn) {
+      tag.textContent = t("fwAutoStateOff");
+      tag.className = "tag";
+    } else if (paused) {
+      tag.textContent = t("fwAutoStateBypassed");
+      tag.className = "tag tag-proxy";
+    } else if (pending) {
+      tag.textContent = t("fwAutoStatePending");
+      tag.className = "tag tag-warn";
+    } else if (tunActive) {
+      tag.textContent = t("fwAutoStateBypassed");
+      tag.className = "tag tag-proxy";
+    } else {
+      tag.textContent = t("fwAutoStateStandby");
+      tag.className = "tag tag-direct";
+    }
+  }
+}
+
 function renderStatus() {
   const badge = document.getElementById("modeBadge");
   const dot = document.getElementById("brandDot");
@@ -884,6 +1061,7 @@ function renderStatus() {
     dot.className = "brand-dot";
     logHint.className = "hint hint-green";
     logHint.textContent = t("hintPAC");
+    renderAutoToggleBannerState();
     return;
   }
 
@@ -913,6 +1091,8 @@ function renderStatus() {
     logHint.className = "hint hint-green";
     logHint.textContent = t("hintPAC");
   }
+
+  renderAutoToggleBannerState();
 }
 
 async function fetchStatus() {
@@ -922,8 +1102,16 @@ async function fetchStatus() {
     renderStatus();
 
     const nicKey = [...(statusData.connected_interfaces || [])].sort().join("|");
-    if (!firewallInitialized || nicKey !== lastNicKey) {
-      lastNicKey = nicKey;
+    const fwSyncKey = [
+      nicKey,
+      statusData.tun_active ? "1" : "0",
+      statusData.udp_auto_paused ? "1" : "0",
+      statusData.tun_udp_pending_allow ? "1" : "0",
+      statusData.auto_toggle_udp_with_tun ? "1" : "0"
+    ].join("::");
+
+    if (!firewallInitialized || fwSyncKey !== lastFwSyncKey) {
+      lastFwSyncKey = fwSyncKey;
       firewallInitialized = true;
       await loadFirewall();
     }
@@ -1099,15 +1287,83 @@ function onSelectProc() {
   if (val) document.getElementById("progPathInput").value = val;
 }
 
+function renderFwNotices() {
+  const banner = document.getElementById("fwNoticeBanner");
+  const textEl = document.getElementById("fwNoticeText");
+  if (!banner || !textEl) return;
+  if (!activeFwNotices.length) {
+    banner.classList.remove("show");
+    textEl.textContent = "";
+    return;
+  }
+  textEl.textContent = activeFwNotices.join("  |  ");
+  banner.classList.add("show");
+}
+
+function dismissFwNotices() {
+  activeFwNotices = [];
+  renderFwNotices();
+}
+
+function syncDelaySelect(delayMs) {
+  const sel = document.getElementById("tunDelaySelect");
+  if (!sel || !delayMs) return;
+  const valStr = String(delayMs);
+  const exists = Array.from(sel.options).some(o => o.value === valStr);
+  if (!exists) {
+    const opt = document.createElement("option");
+    opt.value = valStr;
+    opt.textContent = `${(delayMs / 1000).toFixed(1)} s`;
+    sel.appendChild(opt);
+  }
+  sel.value = valStr;
+}
+
+async function updateAutoToggleUdp() {
+  if (isUpdatingAutoToggle) return;
+  const cb = document.getElementById("autoToggleUdpCb");
+  const sel = document.getElementById("tunDelaySelect");
+  const enabled = !!cb.checked;
+  const delayMs = parseInt(sel.value, 10) || 2500;
+
+  isUpdatingAutoToggle = true;
+  cb.disabled = true;
+  sel.disabled = true;
+  try {
+    const r = await fetch("/api/firewall/auto-toggle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled, delay_ms: delayMs })
+    });
+    const d = await r.json();
+    if (d.status) {
+      statusData = d.status;
+      renderStatus();
+    }
+    await loadFirewall();
+  } catch (e) {
+    await loadFirewall();
+  } finally {
+    isUpdatingAutoToggle = false;
+    cb.disabled = false;
+    sel.disabled = !cb.checked;
+  }
+}
+
 function renderFirewall() {
+  renderFwNotices();
+  renderAutoToggleBannerState();
   if (!fwData) return;
 
-  const notices = fwData.notices || [];
-  const banner = document.getElementById("fwNoticeBanner");
-  if (notices.length && banner) {
-    banner.style.display = "block";
-    banner.textContent = notices.join(" | ");
-    alert(notices.join("\n"));
+  const autoCb = document.getElementById("autoToggleUdpCb");
+  const delaySel = document.getElementById("tunDelaySelect");
+  if (autoCb && !isUpdatingAutoToggle) {
+    const autoOn = fwData.auto_toggle_udp_with_tun ?? true;
+    autoCb.checked = !!autoOn;
+    if (delaySel) {
+      syncDelaySelect(fwData.tun_udp_allow_delay_ms ?? 2500);
+      delaySel.disabled = !autoOn;
+    }
   }
 
   const rules = fwData.rules || [];
@@ -1135,24 +1391,64 @@ function renderFirewall() {
     ).join("");
   }
 
+  // 快捷添加浏览器按钮
+  const quickRow = document.getElementById("quickBrowsersRow");
+  const browsers = fwData.detected_browsers || [];
+  if (quickRow) {
+    if (!browsers.length) {
+      quickRow.style.display = "none";
+      quickRow.innerHTML = "";
+    } else {
+      const existingProgSet = new Set(rules.map(r => String(r.program || "").toLowerCase()));
+      quickRow.style.display = "flex";
+      quickRow.innerHTML =
+        `<span class="meta">${escHtml(t("fwQuickBrowsers"))}</span>` +
+        browsers.map(b => {
+          const added = existingProgSet.has(String(b.path || "").toLowerCase());
+          if (added) {
+            return `<button class="btn-direct" disabled title="${escHtml(b.path)}">✓ ${escHtml(b.name)} (${escHtml(t("fwBrowserAdded"))})</button>`;
+          }
+          return `<button class="btn-proxy" data-action="quick-browser" data-path="${escHtml(b.path)}" title="${escHtml(b.path)}">+ ${escHtml(b.name)}</button>`;
+        }).join("");
+    }
+  }
+
   const fwList = document.getElementById("fwList");
   if (!rules.length) {
     fwList.innerHTML = `<div class="meta" style="padding:12px 6px;">${escHtml(t("fwEmpty"))}</div>`;
     return;
   }
 
+  const autoPausedSet = new Set((fwData.auto_paused_fw_rules || []).map(x => String(x).toLowerCase()));
+
   fwList.innerHTML = rules.map(rule => {
-    const statusTag = rule.enabled
-      ? `<span class="tag tag-block">${escHtml(t("fwBlocking"))}</span>`
-      : `<span class="tag">${escHtml(t("fwDisabled"))}</span>`;
+    const isAutoPaused = !rule.enabled && (!!rule.auto_paused || autoPausedSet.has(String(rule.name || "").toLowerCase()));
+    let statusTag;
+    let toggleBtnText;
+    let toggleBtnCls;
+
+    if (rule.enabled) {
+      statusTag = `<span class="tag tag-block">${escHtml(t("fwBlocking"))}</span>`;
+      toggleBtnText = t("fwDisable");
+      toggleBtnCls = "btn-warn";
+    } else if (isAutoPaused) {
+      statusTag = `<span class="tag tag-proxy" title="${escHtml(t("fwAutoPausedTitle"))}">${escHtml(t("fwAutoPaused"))}</span>`;
+      toggleBtnText = t("fwRestoreNow");
+      toggleBtnCls = "btn-direct";
+    } else {
+      statusTag = `<span class="tag">${escHtml(t("fwDisabled"))}</span>`;
+      toggleBtnText = t("fwEnable");
+      toggleBtnCls = "btn-direct";
+    }
+
     const ifText = (rule.interfaces || []).join(", ") || "Any";
     return `
       <div class="row">
         ${statusTag}
         <span class="tag">${escHtml(ifText)}</span>
         <span class="host" title="${escHtml(rule.program || rule.name)}">${escHtml(rule.program || rule.name)}</span>
-        <button class="${rule.enabled ? "btn-warn" : "btn-direct"}" data-action="toggle-fw" data-name="${escHtml(rule.name)}" data-enabled="${rule.enabled ? "0" : "1"}">
-          ${escHtml(rule.enabled ? t("fwDisable") : t("fwEnable"))}
+        <button class="${toggleBtnCls}" data-action="toggle-fw" data-name="${escHtml(rule.name)}" data-enabled="${rule.enabled ? "0" : "1"}">
+          ${escHtml(toggleBtnText)}
         </button>
         <button class="btn-danger" data-action="del-fw" data-name="${escHtml(rule.name)}">${escHtml(t("fwDelete"))}</button>
       </div>
@@ -1164,12 +1460,18 @@ async function loadFirewall() {
   try {
     const r = await fetch("/api/firewall");
     fwData = await r.json();
+    const notices = fwData.notices || [];
+    if (notices.length) {
+      for (const n of notices) {
+        if (!activeFwNotices.includes(n)) activeFwNotices.push(n);
+      }
+      if (activeFwNotices.length > 4) activeFwNotices = activeFwNotices.slice(-4);
+    }
     renderFirewall();
   } catch (e) {}
 }
 
-async function addFirewallRule() {
-  const prog = document.getElementById("progPathInput").value.trim();
+async function addFirewallRuleForProgram(prog, clearInput = false) {
   const nics = Array.from(document.querySelectorAll(".phys-nic-cb:checked")).map(cb => cb.value);
   if (!prog) return alert(t("fwNeedProg"));
   if (!nics.length) return alert(t("fwNeedNic"));
@@ -1186,13 +1488,18 @@ async function addFirewallRule() {
     });
     const d = await r.json();
     if (!d.ok) alert(d.message || t("fwAddFail"));
-    else document.getElementById("progPathInput").value = "";
-    await loadFirewall();
+    else if (clearInput) document.getElementById("progPathInput").value = "";
+    await Promise.all([loadFirewall(), fetchStatus()]);
   } finally {
     isAddingFw = false;
     btn.disabled = false;
     btn.textContent = t("addFwBtn");
   }
+}
+
+async function addFirewallRule() {
+  const prog = document.getElementById("progPathInput").value.trim();
+  await addFirewallRuleForProgram(prog, true);
 }
 
 async function toggleFwRule(name, enabled) {
@@ -1201,7 +1508,7 @@ async function toggleFwRule(name, enabled) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name, enabled })
   });
-  await loadFirewall();
+  await Promise.all([loadFirewall(), fetchStatus()]);
 }
 
 async function delFwRule(name) {
@@ -1210,7 +1517,7 @@ async function delFwRule(name) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name })
   });
-  await loadFirewall();
+  await Promise.all([loadFirewall(), fetchStatus()]);
 }
 
 document.getElementById("logList").addEventListener("click", (e) => {
@@ -1229,6 +1536,13 @@ document.getElementById("physNicBox").addEventListener("change", (e) => {
   if (!e.target.classList.contains("phys-nic-cb")) return;
   if (e.target.checked) selectedNics.add(e.target.value);
   else selectedNics.delete(e.target.value);
+});
+
+document.getElementById("quickBrowsersRow").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-action='quick-browser']");
+  if (btn && btn.dataset.path) {
+    addFirewallRuleForProgram(btn.dataset.path, false);
+  }
 });
 
 document.getElementById("fwList").addEventListener("click", (e) => {

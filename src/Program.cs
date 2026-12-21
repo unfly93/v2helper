@@ -12,7 +12,6 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
-using Microsoft.Web.WebView2.WinForms;
 
 namespace V2Helper;
 
@@ -37,6 +36,9 @@ public class AppConfig
     [JsonPropertyName("listen_port")] public int ListenPort { get; set; } = 18080;
     [JsonPropertyName("tun_keywords")] public List<string> TunKeywords { get; set; } = ["tun", "wintun", "sing", "v2ray", "xray", "utun"];
     [JsonPropertyName("open_browser_on_start")] public bool OpenBrowserOnStart { get; set; } = false;
+    [JsonPropertyName("auto_toggle_udp_with_tun")] public bool AutoToggleUdpWithTun { get; set; } = true;
+    [JsonPropertyName("tun_udp_allow_delay_ms")] public int TunUdpAllowDelayMs { get; set; } = 2500;
+    [JsonPropertyName("auto_paused_fw_rules")] public List<string> AutoPausedFwRules { get; set; } = [];
 }
 
 public class RulesData
@@ -79,8 +81,11 @@ public class HelperState
     private string _bfB64 = "";
     private int _configVersion;
 
+    // 锁顺序约定：始终先获取 _fwLock 再获取 _lock，绝不在 _lock 内执行 COM / PowerShell 防火墙操作
     private readonly object _lock = new();
+    private readonly object _fwLock = new();
     private readonly SemaphoreSlim _syncGate = new(1, 1);
+
     public int PacVersion { get; private set; } = 1;
     public string PacScript { get; private set; } = "";
     public double PacSizeKb { get; private set; }
@@ -95,6 +100,9 @@ public class HelperState
     private bool _physicalBaselineInitialized;
     private string _lastSyncSig = "";
     private long _lastSyncTick;
+    private long? _tunUpSinceTick;
+    private bool _tunPauseApplied;
+    private List<string> _autoPausedFwRules = [];
     private readonly List<string> _pendingFwNotices = [];
 
     private readonly Queue<LogEntry> _logs = new();
@@ -110,6 +118,11 @@ public class HelperState
         if (!File.Exists(ConfigPath))
             File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new AppConfig(), JsonOpts));
         Cfg = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(ConfigPath)) ?? new AppConfig();
+        Cfg.TunUdpAllowDelayMs = Math.Clamp(Cfg.TunUdpAllowDelayMs, 500, 15000);
+        _autoPausedFwRules = (Cfg.AutoPausedFwRules ?? [])
+            .Where(n => !string.IsNullOrWhiteSpace(n) && n.StartsWith(SystemServices.FwPrefix, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         if (string.IsNullOrWhiteSpace(Cfg.V2RayNDir) &&
             string.IsNullOrWhiteSpace(Cfg.LogDir) &&
@@ -152,7 +165,11 @@ public class HelperState
 
     private void SaveConfig()
     {
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(Cfg, JsonOpts));
+        lock (_lock)
+        {
+            Cfg.AutoPausedFwRules = _autoPausedFwRules.ToList();
+            File.WriteAllText(ConfigPath, JsonSerializer.Serialize(Cfg, JsonOpts));
+        }
     }
 
     public void ReloadGeoSite(bool applyRegistry = true)
@@ -208,7 +225,9 @@ public class HelperState
                 log_dir = logDir,
                 geosite_path = geoPath,
                 log_dir_exists = !string.IsNullOrWhiteSpace(logDir) && Directory.Exists(logDir),
-                geosite_exists = !string.IsNullOrWhiteSpace(geoPath) && File.Exists(geoPath)
+                geosite_exists = !string.IsNullOrWhiteSpace(geoPath) && File.Exists(geoPath),
+                auto_toggle_udp_with_tun = Cfg.AutoToggleUdpWithTun,
+                tun_udp_allow_delay_ms = Cfg.TunUdpAllowDelayMs
             };
         }
     }
@@ -232,6 +251,208 @@ public class HelperState
         }
     }
 
+    private void AddFwNotice(string msg)
+    {
+        lock (_lock)
+        {
+            _pendingFwNotices.Add(msg);
+            if (_pendingFwNotices.Count > 10)
+                _pendingFwNotices.RemoveRange(0, _pendingFwNotices.Count - 10);
+        }
+    }
+
+    private void RemoveFromAutoPaused(string ruleName)
+    {
+        lock (_lock)
+        {
+            int removed = _autoPausedFwRules.RemoveAll(n => n.Equals(ruleName, StringComparison.OrdinalIgnoreCase));
+            if (removed > 0) SaveConfig();
+        }
+    }
+
+    public bool PauseEnabledFwRulesForTun(bool allowUac = false)
+    {
+        lock (_fwLock)
+        {
+            if (!allowUac && !SystemServices.IsAdmin()) return false;
+
+            var enabledNames = SystemServices.ListFirewallRules()
+                .Where(r => r.Enabled && r.Name.StartsWith(SystemServices.FwPrefix, StringComparison.OrdinalIgnoreCase))
+                .Select(r => r.Name)
+                .ToList();
+
+            if (enabledNames.Count > 0)
+            {
+                var (ok, paused) = SystemServices.SetFirewallRulesEnabled(enabledNames, enabled: false, allowUac: allowUac);
+                if (!ok) return false;
+
+                lock (_lock)
+                {
+                    _autoPausedFwRules = _autoPausedFwRules
+                        .Concat(paused)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                    _tunPauseApplied = true;
+                    SaveConfig();
+                }
+
+                AddFwNotice(L10n.T(
+                    $"TUN 模式已稳定开启，已自动暂停 {paused.Count} 条物理网卡 UDP 拦截规则（关 TUN 后立即恢复）",
+                    $"TUN active confirmed; auto-paused {paused.Count} physical-NIC UDP block rule(s) (auto-restores when TUN stops)"));
+            }
+            else
+            {
+                lock (_lock) _tunPauseApplied = true;
+            }
+            return true;
+        }
+    }
+
+    public bool RestoreAutoPausedFwRules(string reason = "tun_off", bool allowUac = false)
+    {
+        lock (_fwLock)
+        {
+            List<string> toRestore;
+            lock (_lock) toRestore = _autoPausedFwRules.ToList();
+
+            if (toRestore.Count == 0)
+            {
+                lock (_lock) _tunPauseApplied = false;
+                return true;
+            }
+
+            if (!allowUac && !SystemServices.IsAdmin()) return false;
+
+            var (ok, restored) = SystemServices.SetFirewallRulesEnabled(toRestore, enabled: true, allowUac: allowUac);
+            if (!ok) return false;
+
+            lock (_lock)
+            {
+                _autoPausedFwRules.Clear();
+                _tunPauseApplied = false;
+                SaveConfig();
+            }
+
+            if (reason == "tun_off" && restored.Count > 0)
+            {
+                AddFwNotice(L10n.T(
+                    $"检测到 TUN 已关闭，已立即恢复 {restored.Count} 条物理网卡 UDP 拦截规则",
+                    $"TUN turned off; immediately restored {restored.Count} physical-NIC UDP block rule(s)"));
+            }
+            return true;
+        }
+    }
+
+    public void SetAutoToggleUdp(bool enabled, int? delayMs = null)
+    {
+        lock (_lock)
+        {
+            Cfg.AutoToggleUdpWithTun = enabled;
+            if (delayMs.HasValue)
+                Cfg.TunUdpAllowDelayMs = Math.Clamp(delayMs.Value, 500, 15000);
+            SaveConfig();
+
+            if (enabled && TunActive)
+            {
+                _tunUpSinceTick = Environment.TickCount64;
+                _tunPauseApplied = false;
+            }
+            else if (!enabled)
+            {
+                _tunUpSinceTick = null;
+            }
+        }
+
+        if (!enabled)
+            RestoreAutoPausedFwRules("toggle_off", allowUac: true);
+    }
+
+    public (bool Ok, string Message) AddFirewallRuleManaged(string program, List<string> nics)
+    {
+        lock (_fwLock)
+        {
+            bool createPaused;
+            lock (_lock) createPaused = Cfg.AutoToggleUdpWithTun && TunActive && _tunPauseApplied;
+
+            var (ok, msg) = SystemServices.AddFirewallRule(program, nics, enabled: !createPaused);
+            if (ok)
+            {
+                if (createPaused)
+                {
+                    lock (_lock)
+                    {
+                        if (!_autoPausedFwRules.Contains(msg, StringComparer.OrdinalIgnoreCase))
+                        {
+                            _autoPausedFwRules.Add(msg);
+                            SaveConfig();
+                        }
+                    }
+                }
+                else
+                {
+                    RemoveFromAutoPaused(msg);
+                }
+            }
+            return (ok, msg);
+        }
+    }
+
+    public (bool Ok, string Message) ToggleFirewallRuleManaged(string name, bool enabled)
+    {
+        lock (_fwLock)
+        {
+            var (ok, msg) = SystemServices.ToggleFirewallRule(name, enabled);
+            if (ok) RemoveFromAutoPaused(name);
+            return (ok, msg);
+        }
+    }
+
+    public (bool Ok, string Message) DeleteFirewallRuleManaged(string name)
+    {
+        lock (_fwLock)
+        {
+            var (ok, msg) = SystemServices.DeleteFirewallRule(name);
+            if (ok) RemoveFromAutoPaused(name);
+            return (ok, msg);
+        }
+    }
+
+    public object FirewallDto()
+    {
+        List<string> pausedList;
+        bool autoToggle;
+        int delayMs;
+        lock (_lock)
+        {
+            pausedList = _autoPausedFwRules.ToList();
+            autoToggle = Cfg.AutoToggleUdpWithTun;
+            delayMs = Cfg.TunUdpAllowDelayMs;
+        }
+        var pausedSet = new HashSet<string>(pausedList, StringComparer.OrdinalIgnoreCase);
+
+        var rules = SystemServices.ListFirewallRules().Select(r => new
+        {
+            name = r.Name,
+            enabled = r.Enabled,
+            program = r.Program,
+            interfaces = r.Interfaces,
+            auto_paused = !r.Enabled && pausedSet.Contains(r.Name)
+        }).ToList();
+
+        return new
+        {
+            is_admin = SystemServices.IsAdmin(),
+            physical_interfaces = PhysicalInterfaces(),
+            rules,
+            notices = ConsumeFwNotices(),
+            auto_toggle_udp_with_tun = autoToggle,
+            tun_udp_allow_delay_ms = delayMs,
+            udp_auto_paused = pausedSet.Count > 0,
+            auto_paused_fw_rules = pausedList,
+            detected_browsers = SystemServices.DetectBrowsers()
+        };
+    }
+
     public void RebuildPac(bool applyRegistry = true)
     {
         lock (_lock)
@@ -250,60 +471,110 @@ public class HelperState
         if (!_syncGate.Wait(0)) return;
         try
         {
-            var connected = SystemServices.GetConnectedInterfaces();
-            var kws = Cfg.TunKeywords.Select(k => k.ToLowerInvariant()).ToList();
-            var tuns = connected.Where(n => kws.Any(k => n.ToLowerInvariant().Contains(k))).ToList();
+            var infos = SystemServices.GetConnectedInterfaceInfos();
+            var kws = Cfg.TunKeywords.ToList();
+            var connected = infos.Select(i => i.Name).ToList();
+            var tuns = infos.Where(i => SystemServices.IsTunInterface(i, kws)).Select(i => i.Name).ToList();
             var tunSet = new HashSet<string>(tuns, StringComparer.OrdinalIgnoreCase);
             var physical = connected.Where(n => !tunSet.Contains(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            bool tunNow = tuns.Count > 0;
 
-            List<string> newlyAddedNics = [];
-            bool shouldSync = false;
+            List<string> nicsToSync = [];
+            bool isStartupSync = false;
+            bool needRestoreUdp = false;
+            bool needPauseUdp = false;
 
+            long now = Environment.TickCount64;
             lock (_lock)
             {
                 ConnectedInterfaces = connected;
                 TunInterfaces = tuns;
-                TunActive = tuns.Count > 0;
+                TunActive = tunNow;
 
                 var physSet = new HashSet<string>(physical, StringComparer.OrdinalIgnoreCase);
                 if (!_physicalBaselineInitialized)
                 {
                     _physicalBaselineInitialized = true;
+                    // 启动首次即核对并补齐当前在线物理网卡，避免上次规则漏绑新网卡
+                    if (physical.Count > 0)
+                    {
+                        nicsToSync = physical.ToList();
+                        isStartupSync = true;
+                    }
                 }
                 else
                 {
-                    newlyAddedNics = physical.Where(n => !_lastPhysicalInterfaces.Contains(n)).ToList();
+                    var newlyAdded = physical.Where(n => !_lastPhysicalInterfaces.Contains(n)).ToList();
+                    if (newlyAdded.Count > 0)
+                    {
+                        string sig = string.Join("|", newlyAdded.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                                     + "::"
+                                     + string.Join("|", physical.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+                        if (sig != _lastSyncSig || (now - _lastSyncTick) > 6000)
+                        {
+                            _lastSyncSig = sig;
+                            _lastSyncTick = now;
+                            nicsToSync = newlyAdded;
+                        }
+                    }
                 }
                 _lastPhysicalInterfaces = physSet;
 
-                if (newlyAddedNics.Count > 0)
+                // 非对称延迟状态机：关 TUN 0 延迟立即恢复；开 TUN 延迟确认后再放行
+                if (!tunNow)
                 {
-                    string sig = string.Join("|", newlyAddedNics.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
-                                 + "::"
-                                 + string.Join("|", physical.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
-                    long now = Environment.TickCount64;
-                    if (sig != _lastSyncSig || (now - _lastSyncTick) > 6000)
-                    {
-                        _lastSyncSig = sig;
-                        _lastSyncTick = now;
-                        shouldSync = true;
-                    }
+                    _tunUpSinceTick = null;
+                    _tunPauseApplied = false;
+                    if (_autoPausedFwRules.Count > 0)
+                        needRestoreUdp = true;
+                }
+                else if (Cfg.AutoToggleUdpWithTun)
+                {
+                    _tunUpSinceTick ??= now;
+                    if (!_tunPauseApplied && (now - _tunUpSinceTick.Value) >= Cfg.TunUdpAllowDelayMs)
+                        needPauseUdp = true;
+                }
+                else
+                {
+                    _tunUpSinceTick = null;
+                    if (_autoPausedFwRules.Count > 0)
+                        needRestoreUdp = true;
                 }
             }
 
-            if (shouldSync && newlyAddedNics.Count > 0)
+            // 1) 优先恢复被暂停的 UDP 拦截（关 TUN 0 延迟，最高优先级）
+            if (needRestoreUdp)
+                RestoreAutoPausedFwRules("tun_off", allowUac: false);
+
+            // 2) 启动补齐或新物理网卡增量补建（保留离线物理网卡与原 Enabled 状态）
+            if (nicsToSync.Count > 0)
             {
-                var (addedRules, programs) = SystemServices.SyncNewInterfacesToExistingRules(newlyAddedNics, physical);
+                List<string> addedRules;
+                List<string> programs;
+                lock (_fwLock)
+                {
+                    (addedRules, programs) = SystemServices.SyncNewInterfacesToExistingRules(
+                        nicsToSync, tuns, kws, allowUac: false);
+                }
+
                 if (addedRules.Count > 0)
                 {
-                    string nicsText = string.Join(", ", newlyAddedNics);
+                    string nicsText = string.Join(", ", nicsToSync);
                     string progsText = string.Join(", ", programs.Distinct(StringComparer.OrdinalIgnoreCase));
-                    string msg = L10n.T(
-                        $"检测到新物理网卡 [{nicsText}]，已自动为 {progsText} 补建 UDP 防火墙规则",
-                        $"Detected new physical NIC(s) [{nicsText}]; auto-updated UDP firewall rules for {progsText}");
-                    lock (_lock) _pendingFwNotices.Add(msg);
+                    string msg = isStartupSync
+                        ? L10n.T(
+                            $"启动自检发现物理网卡 [{nicsText}] 未覆盖，已自动为 {progsText} 补齐 UDP 防火墙规则",
+                            $"Startup check found uncovered physical NIC(s) [{nicsText}]; updated UDP firewall rules for {progsText}")
+                        : L10n.T(
+                            $"检测到新物理网卡 [{nicsText}]，已自动为 {progsText} 补建 UDP 防火墙规则",
+                            $"Detected new physical NIC(s) [{nicsText}]; auto-updated UDP firewall rules for {progsText}");
+                    AddFwNotice(msg);
                 }
             }
+
+            // 3) 开 TUN 稳定满延迟窗口后放行托管 UDP 拦截规则
+            if (needPauseUdp)
+                PauseEnabledFwRulesForTun(allowUac: false);
 
             SyncMode(forceApply);
         }
@@ -527,18 +798,24 @@ public class HelperState
     {
         lock (_lock)
         {
+            bool pendingAllow = Cfg.AutoToggleUdpWithTun && TunActive && !_tunPauseApplied && _tunUpSinceTick.HasValue;
             return new
             {
                 mode = CurrentMode,
                 manual_paused = ManualPaused,
                 tun_active = TunActive,
-                tun_interfaces = TunInterfaces,
-                connected_interfaces = ConnectedInterfaces,
+                tun_interfaces = TunInterfaces.ToList(),
+                connected_interfaces = ConnectedInterfaces.ToList(),
                 pac_version = PacVersion,
                 pac_size_kb = Math.Round(PacSizeKb, 1),
                 pac_url = PacUrl,
                 // 保持 "(未检测到日志)" 作为固定标识，由前端 ui/index.html 按所选语言渲染
-                log_file = string.IsNullOrEmpty(CurrentLogFile) ? "(未检测到日志)" : Path.GetFileName(CurrentLogFile)
+                log_file = string.IsNullOrEmpty(CurrentLogFile) ? "(未检测到日志)" : Path.GetFileName(CurrentLogFile),
+                auto_toggle_udp_with_tun = Cfg.AutoToggleUdpWithTun,
+                tun_udp_allow_delay_ms = Cfg.TunUdpAllowDelayMs,
+                udp_auto_paused = _autoPausedFwRules.Count > 0,
+                auto_paused_fw_rules = _autoPausedFwRules.ToList(),
+                tun_udp_pending_allow = pendingAllow
             };
         }
     }
@@ -554,79 +831,6 @@ public class HelperState
                 china_count = ChinaCount
             };
         }
-    }
-}
-
-public class MainForm : Form
-{
-    private WebView2? _webView;
-    private readonly string _url;
-    private bool _allowClose;
-    private bool _initializing;
-
-    public MainForm(string url)
-    {
-        _url = url;
-        Text = L10n.T("v2helper 控制台", "v2helper Console");
-        Width = 1120;
-        Height = 760;
-        StartPosition = FormStartPosition.CenterScreen;
-        BackColor = Color.FromArgb(15, 23, 42);
-    }
-
-    public async Task OpenConsoleAsync()
-    {
-        Show();
-        Activate();
-        if (_webView != null || _initializing) return;
-
-        _initializing = true;
-        try
-        {
-            var wv = new WebView2 { Dock = DockStyle.Fill };
-            Controls.Add(wv);
-            _webView = wv;
-            await wv.EnsureCoreWebView2Async();
-            wv.Source = new Uri(_url);
-        }
-        catch
-        {
-            ReleaseWebView();
-            Process.Start(new ProcessStartInfo(_url) { UseShellExecute = true });
-            Hide();
-        }
-        finally
-        {
-            _initializing = false;
-        }
-    }
-
-    private void ReleaseWebView()
-    {
-        if (_webView == null) return;
-        Controls.Remove(_webView);
-        _webView.Dispose();
-        _webView = null;
-    }
-
-    public void ForceClose()
-    {
-        _allowClose = true;
-        ReleaseWebView();
-        Close();
-    }
-
-    protected override void OnFormClosing(FormClosingEventArgs e)
-    {
-        if (!_allowClose && e.CloseReason == CloseReason.UserClosing)
-        {
-            e.Cancel = true;
-            Hide();
-            ReleaseWebView();
-            return;
-        }
-        ReleaseWebView();
-        base.OnFormClosing(e);
     }
 }
 
@@ -663,31 +867,47 @@ internal static class Program
         using var mutex = new Mutex(true, @"Global\v2helper_single_instance", out bool createdNew);
         if (!createdNew)
         {
-            Process.Start(new ProcessStartInfo("http://127.0.0.1:18080/") { UseShellExecute = true });
+            SystemServices.OpenInBrowser("http://127.0.0.1:18080/");
             return;
         }
 
         ApplicationConfiguration.Initialize();
+        var uiSync = new WindowsFormsSynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(uiSync);
+        using var appContext = new ApplicationContext();
+
         var state = new HelperState();
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => SystemServices.ClearSystemPac();
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            state.RestoreAutoPausedFwRules("process_exit", allowUac: false);
+            SystemServices.ClearSystemPac();
+        };
 
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders();
         builder.WebHost.UseUrls($"http://{state.Cfg.ListenHost}:{state.Cfg.ListenPort}");
         var app = builder.Build();
 
-        MainForm? mainForm = null;
         NotifyIcon? tray = null;
+        int shuttingDown = 0;
 
         void ShutdownAll()
         {
+            if (Interlocked.Exchange(ref shuttingDown, 1) == 1) return;
             state.Cts.Cancel();
+            state.RestoreAutoPausedFwRules("shutdown", allowUac: false);
             SystemServices.ClearSystemPac();
             _ = app.StopAsync();
-            if (mainForm != null && !mainForm.IsDisposed)
-                mainForm.BeginInvoke(() => { tray?.Dispose(); mainForm.ForceClose(); Application.Exit(); });
-            else
-                Application.Exit();
+            uiSync.Post(_ =>
+            {
+                if (tray != null)
+                {
+                    tray.Visible = false;
+                    tray.Dispose();
+                    tray = null;
+                }
+                appContext.ExitThread();
+            }, null);
         }
 
         app.MapGet("/", async ctx => await ServeIndex(ctx, state));
@@ -706,13 +926,7 @@ internal static class Program
             string dir = SystemServices.DetectV2RayNDir();
             return Results.Json(new { ok = !string.IsNullOrWhiteSpace(dir), dir });
         });
-        app.MapGet("/api/firewall", () => Results.Json(new
-        {
-            is_admin = SystemServices.IsAdmin(),
-            physical_interfaces = state.PhysicalInterfaces(),
-            rules = SystemServices.ListFirewallRules(),
-            notices = state.ConsumeFwNotices()
-        }));
+        app.MapGet("/api/firewall", () => Results.Json(state.FirewallDto()));
         app.MapGet("/api/processes", () => Results.Json(new { processes = SystemServices.ListRunningProcesses() }));
         app.MapGet("/api/logs/stream", async ctx =>
         {
@@ -768,21 +982,31 @@ internal static class Program
             var nics = body.TryGetProperty("interfaces", out var i)
                 ? i.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x != "").ToList()
                 : [];
-            var (ok, msg) = SystemServices.AddFirewallRule(prog, nics);
+            var (ok, msg) = state.AddFirewallRuleManaged(prog, nics);
             return Results.Json(new { ok, message = msg }, statusCode: ok ? 200 : 400);
+        });
+        app.MapPost("/api/firewall/auto-toggle", async (HttpContext ctx) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonElement>(ctx.Request.Body);
+            bool enabled = !body.TryGetProperty("enabled", out var e) || e.GetBoolean();
+            int? delayMs = body.TryGetProperty("delay_ms", out var d) && d.ValueKind == JsonValueKind.Number && d.TryGetInt32(out int ms)
+                ? ms
+                : null;
+            state.SetAutoToggleUdp(enabled, delayMs);
+            return Results.Json(new { ok = true, status = state.StatusDto() });
         });
         app.MapPut("/api/firewall", async (HttpContext ctx) =>
         {
             var body = await JsonSerializer.DeserializeAsync<JsonElement>(ctx.Request.Body);
             string name = body.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
             bool enabled = body.TryGetProperty("enabled", out var e) && e.GetBoolean();
-            var (ok, msg) = SystemServices.ToggleFirewallRule(name, enabled);
+            var (ok, msg) = state.ToggleFirewallRuleManaged(name, enabled);
             return Results.Json(new { ok, message = msg }, statusCode: ok ? 200 : 400);
         });
         app.MapDelete("/api/firewall", async (HttpContext ctx) =>
         {
             var body = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(ctx.Request.Body);
-            var (ok, msg) = SystemServices.DeleteFirewallRule(body?.GetValueOrDefault("name") ?? "");
+            var (ok, msg) = state.DeleteFirewallRuleManaged(body?.GetValueOrDefault("name") ?? "");
             return Results.Json(new { ok, message = msg }, statusCode: ok ? 200 : 400);
         });
         app.MapPost("/api/shutdown", () =>
@@ -797,23 +1021,18 @@ internal static class Program
         {
             while (!state.Cts.Token.IsCancellationRequested)
             {
-                await Task.Delay(4000, state.Cts.Token).ContinueWith(_ => { });
+                await Task.Delay(1000, state.Cts.Token).ContinueWith(_ => { });
                 if (!state.Cts.Token.IsCancellationRequested) state.RefreshInterfacesAndSync();
             }
         });
         _ = Task.Run(() => state.RunLogTailLoopAsync());
         _ = app.RunAsync();
 
-        mainForm = new MainForm(state.UiUrl);
         var menu = new ContextMenuStrip();
         var openItem = new ToolStripMenuItem(
-            L10n.T("打开控制台", "Open Console"),
+            L10n.T("打开控制台 (浏览器)", "Open Console (Browser)"),
             null,
-            (_, _) => _ = mainForm.OpenConsoleAsync());
-        var browserItem = new ToolStripMenuItem(
-            L10n.T("在浏览器中打开", "Open in Browser"),
-            null,
-            (_, _) => Process.Start(new ProcessStartInfo(state.UiUrl) { UseShellExecute = true }));
+            (_, _) => SystemServices.OpenInBrowser(state.UiUrl));
         var pauseItem = new ToolStripMenuItem(
             L10n.T("暂停 PAC", "Pause PAC"),
             null,
@@ -830,7 +1049,7 @@ internal static class Program
             L10n.T("安全退出", "Safe Exit"),
             null,
             (_, _) => ShutdownAll());
-        menu.Items.AddRange([openItem, browserItem, pauseItem, new ToolStripSeparator(), exitItem]);
+        menu.Items.AddRange([openItem, pauseItem, new ToolStripSeparator(), exitItem]);
 
         tray = new NotifyIcon
         {
@@ -839,12 +1058,13 @@ internal static class Program
             ContextMenuStrip = menu,
             Visible = true
         };
-        tray.DoubleClick += (_, _) => _ = mainForm.OpenConsoleAsync();
+        tray.DoubleClick += (_, _) => SystemServices.OpenInBrowser(state.UiUrl);
 
         if (state.Cfg.OpenBrowserOnStart)
-            _ = mainForm.OpenConsoleAsync();
+            SystemServices.OpenInBrowser(state.UiUrl);
 
-        Application.Run();
+        Application.Run(appContext);
+        state.RestoreAutoPausedFwRules("exit", allowUac: false);
         SystemServices.ClearSystemPac();
     }
 

@@ -62,6 +62,9 @@ DEFAULT_CONFIG = {
     "listen_port": 18080,
     "tun_keywords": ["tun", "wintun", "sing", "v2ray", "xray", "utun"],
     "open_browser_on_start": False,
+    "auto_toggle_udp_with_tun": True,
+    "tun_udp_allow_delay_ms": 2500,
+    "auto_paused_fw_rules": [],
 }
 
 DEFAULT_CHINA_DOMAINS = [
@@ -302,8 +305,15 @@ _IP_ADAPTER_ADDRESSES_LH._fields_ = [
     ("OperStatus", ctypes.c_int),
 ]
 
+IGNORE_NIC_KEYWORDS = [
+    "wfp ", "qos packet scheduler", "lightweight filter", "filter driver",
+    "hyper-v virtual switch", "vswitch", "vethernet",
+    "virtual filtering platform", "npcap", "teredo",
+    "isatap", "6to4", "本地连接*", "local area connection*",
+]
 
-def _get_interfaces_via_iphlpapi():
+
+def _get_interface_infos_via_iphlpapi():
     iphlpapi = ctypes.windll.iphlpapi
     family = 0  # AF_UNSPEC
     flags = 0x0000  # GAA_FLAG_NONE
@@ -319,27 +329,27 @@ def _get_interfaces_via_iphlpapi():
             continue
         return None
 
-    ignore_keywords = [
-        "wfp ", "qos packet scheduler", "lightweight filter", "filter driver",
-        "hyper-v virtual switch", "vswitch", "vethernet",
-        "virtual filtering platform", "npcap", "teredo",
-        "isatap", "6to4", "本地连接*", "local area connection*",
-    ]
-
     result = []
+    seen = set()
     ptr = ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES_LH))
     while ptr:
         addr = ptr.contents
         if addr.OperStatus == 1 and addr.IfType not in (24, 131):  # IfOperStatusUp, exclude Loopback/Tunnel
             name = (addr.FriendlyName or "").strip()
-            if name and not any(k in name.lower() for k in ignore_keywords) and name not in result:
-                result.append(name)
+            desc = (addr.Description or "").strip()
+            low_name = name.lower()
+            low_desc = desc.lower()
+            if name and low_name not in seen:
+                if not any(k in low_name or k in low_desc for k in IGNORE_NIC_KEYWORDS):
+                    seen.add(low_name)
+                    result.append((name, desc))
         ptr = addr.Next
     return result
 
 
-def get_connected_interfaces():
-    via_api = _get_interfaces_via_iphlpapi()
+def get_connected_interface_infos() -> list[tuple[str, str]]:
+    """返回 [(FriendlyName, Description), ...]，同时检查名称与驱动描述以防 TUN 改名误判。"""
+    via_api = _get_interface_infos_via_iphlpapi()
     if via_api is not None:
         return via_api
 
@@ -357,14 +367,8 @@ def get_connected_interfaces():
     except Exception:
         return []
 
-    ignore_keywords = [
-        "wfp ", "qos packet scheduler", "lightweight filter", "filter driver",
-        "hyper-v virtual switch", "vswitch", "vethernet",
-        "virtual filtering platform", "npcap", "teredo",
-        "isatap", "6to4", "本地连接*", "local area connection*",
-    ]
-
     connected = []
+    seen = set()
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("-"):
@@ -373,11 +377,19 @@ def get_connected_interfaces():
             parts = line.split(None, 3)
             if len(parts) >= 4:
                 name = parts[3].strip()
-                if any(k in name.lower() for k in ignore_keywords):
+                low_name = name.lower()
+                if any(k in low_name for k in IGNORE_NIC_KEYWORDS):
                     continue
-                if name not in connected:
-                    connected.append(name)
+                if low_name not in seen:
+                    seen.add(low_name)
+                    connected.append((name, ""))
     return connected
+
+
+def is_tun_interface(name: str, desc: str, keywords: list[str]) -> bool:
+    low_name = (name or "").lower()
+    low_desc = (desc or "").lower()
+    return any(k in low_name or k in low_desc for k in keywords)
 
 
 def _run_ps(script: str, require_admin: bool = False, timeout: int = 20):
@@ -419,6 +431,37 @@ def detect_v2rayn_dir() -> str:
     except Exception:
         pass
     return ""
+
+
+def detect_browsers() -> list[dict]:
+    candidates = [
+        ("Chrome", [
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Google\Chrome\Application\chrome.exe"),
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Google\Chrome\Application\chrome.exe"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Google\Chrome\Application\chrome.exe"),
+        ]),
+        ("Edge", [
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Microsoft\Edge\Application\msedge.exe"),
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Microsoft\Edge\Application\msedge.exe"),
+        ]),
+        ("Brave", [
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+        ]),
+        ("Firefox", [
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Mozilla Firefox\firefox.exe"),
+            os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Mozilla Firefox\firefox.exe"),
+        ]),
+    ]
+    found = []
+    seen = set()
+    for label, paths in candidates:
+        for p in paths:
+            if p and os.path.isfile(p) and p.lower() not in seen:
+                seen.add(p.lower())
+                found.append({"name": label, "path": p})
+                break
+    return found
 
 
 def list_running_processes():
@@ -470,27 +513,34 @@ def list_firewall_rules():
         data = json.loads(raw)
         if isinstance(data, dict):
             data = [data]
+        for r in data:
+            ifaces = r.get("interfaces") or []
+            if isinstance(ifaces, str):
+                ifaces = [ifaces]
+            r["interfaces"] = [i for i in ifaces if i]
         return data
     except Exception:
         return []
 
 
-def add_firewall_rule(program_path: str, interfaces: list[str]):
+def add_firewall_rule(program_path: str, interfaces: list[str], enabled: bool = True):
     prog = program_path.strip().strip('"').strip("'")
     if not prog or not prog.lower().endswith(".exe"):
         return False, _t("请输入有效的 .exe 程序路径", "Please enter a valid .exe program path.")
-    if not interfaces:
+    clean_ifaces = [i for i in dict.fromkeys(interfaces) if i and i.lower() != "any"]
+    if not clean_ifaces:
         return False, _t("请至少选择一个物理网卡", "Please select at least one physical NIC.")
 
     exe_name = os.path.splitext(os.path.basename(prog))[0]
     short_hash = hashlib.md5(prog.lower().encode("utf-8")).hexdigest()[:6]
     rule_name = f"{FW_PREFIX}{exe_name}_{short_hash}"
 
-    if_array = "@(" + ",".join(_ps_quote(i) for i in interfaces) + ")"
+    if_array = "@(" + ",".join(_ps_quote(i) for i in clean_ifaces) + ")"
+    enabled_val = "True" if enabled else "False"
     ps = (
         f"Remove-NetFirewallRule -DisplayName {_ps_quote(rule_name)} -ErrorAction SilentlyContinue; "
         f"New-NetFirewallRule -DisplayName {_ps_quote(rule_name)} "
-        f"-Direction Outbound -Action Block -Protocol UDP "
+        f"-Direction Outbound -Action Block -Protocol UDP -Enabled {enabled_val} "
         f"-Program {_ps_quote(prog)} -InterfaceAlias {if_array} -Profile Any | Out-Null"
     )
     try:
@@ -515,6 +565,24 @@ def toggle_firewall_rule(rule_name: str, enabled: bool):
         return False, str(e)
 
 
+def set_firewall_rules_enabled(rule_names: list[str], enabled: bool, allow_uac: bool = False):
+    valid = [n for n in dict.fromkeys(rule_names) if n and n.startswith(FW_PREFIX)]
+    if not valid:
+        return True, []
+    if not allow_uac and not is_admin():
+        return False, []
+    val = "True" if enabled else "False"
+    cmds = [
+        f"Set-NetFirewallRule -DisplayName {_ps_quote(name)} -Enabled {val} -ErrorAction SilentlyContinue"
+        for name in valid
+    ]
+    try:
+        _run_ps("; ".join(cmds), require_admin=allow_uac, timeout=25)
+        return True, valid
+    except Exception:
+        return False, []
+
+
 def delete_firewall_rule(rule_name: str):
     if not rule_name.startswith(FW_PREFIX):
         return False, _t("仅允许删除本工具创建的规则", "Only rules created by this tool can be deleted.")
@@ -526,51 +594,78 @@ def delete_firewall_rule(rule_name: str):
         return False, str(e)
 
 
-def sync_new_interfaces_to_existing_rules(new_interfaces: list[str], all_physical_interfaces: list[str]):
-    new_nics = list(dict.fromkeys(i for i in new_interfaces if i))
+def sync_new_interfaces_to_existing_rules(
+    new_interfaces: list[str],
+    tun_interfaces: list[str],
+    tun_keywords: list[str],
+    allow_uac: bool = False,
+):
+    """
+    将缺失的在线物理网卡并入现有 V2Helper_NoPhysUDP_* 规则：
+    1) 保留暂时离线的历史物理网卡（不洗掉），只剔除 TUN 网卡和 Any；
+    2) 保留每条规则原有的 Enabled 状态（不会把停用/TUN 放行中的规则误改回启用）。
+    """
+    new_nics = [i for i in dict.fromkeys(new_interfaces) if i and i.lower() != "any"]
     if not new_nics:
         return [], []
-    phys_set = set(all_physical_interfaces)
+    if not allow_uac and not is_admin():
+        return [], []
+
+    tun_lower = {t.lower() for t in tun_interfaces}
+    kw_lower = [k.lower() for k in tun_keywords]
     existing_rules = list_firewall_rules()
     if not existing_rules:
         return [], []
 
-    by_prog: dict[str, set[str]] = {}
-    for r in existing_rules:
-        prog = (r.get("program") or "").strip()
-        if not prog:
-            continue
-        s = by_prog.setdefault(prog, set())
-        for nic in (r.get("interfaces") or []):
-            if nic in phys_set:
-                s.add(nic)
-
     updates = []
-    for prog, if_set in by_prog.items():
-        before = len(if_set)
-        if_set.update(new_nics)
-        if len(if_set) == before:
+    for r in existing_rules:
+        rule_name = (r.get("name") or "").strip()
+        prog = (r.get("program") or "").strip()
+        if not rule_name.startswith(FW_PREFIX) or not prog:
             continue
-        exe_name = os.path.splitext(os.path.basename(prog))[0]
-        short_hash = hashlib.md5(prog.lower().encode("utf-8")).hexdigest()[:6]
-        rule_name = f"{FW_PREFIX}{exe_name}_{short_hash}"
-        updates.append((prog, rule_name, sorted(if_set)))
+
+        enabled = bool(r.get("enabled", True))
+        existing_ifaces = []
+        existing_lower = set()
+        for nic in (r.get("interfaces") or []):
+            if not nic:
+                continue
+            low = nic.lower()
+            if low == "any" or low in tun_lower or any(k in low for k in kw_lower):
+                continue
+            if low not in existing_lower:
+                existing_lower.add(low)
+                existing_ifaces.append(nic)
+
+        before_set = set(existing_lower)
+        merged = list(existing_ifaces)
+        for nic in new_nics:
+            low = nic.lower()
+            if low not in existing_lower:
+                existing_lower.add(low)
+                merged.append(nic)
+
+        if existing_lower == before_set or not merged:
+            continue
+
+        updates.append((prog, rule_name, sorted(merged, key=str.lower), enabled))
 
     if not updates:
         return [], []
 
-    # 合并为单次 PowerShell 调用，避免每个程序各拉起一次提权进程
+    # 合并为单次 PowerShell 调用，保留原 Enabled 状态
     cmds = []
-    for prog, rule_name, ifaces in updates:
+    for prog, rule_name, ifaces, enabled in updates:
         if_array = "@(" + ",".join(_ps_quote(i) for i in ifaces) + ")"
+        enabled_val = "True" if enabled else "False"
         cmds.append(
             f"Remove-NetFirewallRule -DisplayName {_ps_quote(rule_name)} -ErrorAction SilentlyContinue; "
             f"New-NetFirewallRule -DisplayName {_ps_quote(rule_name)} "
-            f"-Direction Outbound -Action Block -Protocol UDP "
+            f"-Direction Outbound -Action Block -Protocol UDP -Enabled {enabled_val} "
             f"-Program {_ps_quote(prog)} -InterfaceAlias {if_array} -Profile Any | Out-Null"
         )
     try:
-        _run_ps("; ".join(cmds), require_admin=True, timeout=30)
+        _run_ps("; ".join(cmds), require_admin=allow_uac, timeout=30)
         return [u[1] for u in updates], [os.path.basename(u[0]) for u in updates]
     except Exception:
         return [], []
@@ -581,6 +676,10 @@ class HelperState:
         if not CONFIG_PATH.exists():
             CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2, ensure_ascii=False), encoding="utf-8")
         self.cfg = {**DEFAULT_CONFIG, **json.loads(CONFIG_PATH.read_text(encoding="utf-8"))}
+        if not isinstance(self.cfg.get("auto_paused_fw_rules"), list):
+            self.cfg["auto_paused_fw_rules"] = []
+        self.cfg["tun_udp_allow_delay_ms"] = max(500, min(15000, int(self.cfg.get("tun_udp_allow_delay_ms", 2500))))
+        self.cfg["auto_toggle_udp_with_tun"] = bool(self.cfg.get("auto_toggle_udp_with_tun", True))
 
         if not self.cfg.get("v2rayn_dir") and not self.cfg.get("log_dir") and not self.cfg.get("geosite_path"):
             detected = detect_v2rayn_dir()
@@ -598,6 +697,7 @@ class HelperState:
         self.rules.setdefault("force_direct", [])
 
         self.lock = threading.RLock()
+        self.fw_lock = threading.Lock()
         self.config_version = 0
         self.china_suffix = []
         self.china_full = []
@@ -615,6 +715,12 @@ class HelperState:
         self._physical_baseline_ready = False
         self._last_sync_sig = ""
         self._last_sync_ts = 0.0
+        self._tun_up_since: float | None = None
+        self._tun_pause_applied = False
+        self.auto_paused_fw_rules: list[str] = [
+            n for n in self.cfg.get("auto_paused_fw_rules", [])
+            if isinstance(n, str) and n.startswith(FW_PREFIX)
+        ]
         self.pending_fw_notices = []
         self.current_mode = "INIT"
         self.current_log_file = ""
@@ -624,7 +730,9 @@ class HelperState:
         self.reload_geosite(apply_registry=False)
 
     def _save_config(self):
-        CONFIG_PATH.write_text(json.dumps(self.cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        with self.lock:
+            self.cfg["auto_paused_fw_rules"] = list(self.auto_paused_fw_rules)
+            CONFIG_PATH.write_text(json.dumps(self.cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def resolve_log_dir(self) -> str:
         with self.lock:
@@ -685,6 +793,8 @@ class HelperState:
                 "geosite_path": geo_path,
                 "log_dir_exists": bool(log_dir and os.path.isdir(log_dir)),
                 "geosite_exists": bool(geo_path and os.path.isfile(geo_path)),
+                "auto_toggle_udp_with_tun": bool(self.cfg.get("auto_toggle_udp_with_tun", True)),
+                "tun_udp_allow_delay_ms": int(self.cfg.get("tun_udp_allow_delay_ms", 2500)),
             }
 
     def pac_url(self):
@@ -703,6 +813,92 @@ class HelperState:
             notices = list(self.pending_fw_notices)
             self.pending_fw_notices.clear()
             return notices
+
+    def add_fw_notice(self, msg: str):
+        with self.lock:
+            self.pending_fw_notices.append(msg)
+            if len(self.pending_fw_notices) > 10:
+                self.pending_fw_notices = self.pending_fw_notices[-10:]
+
+    def remove_from_auto_paused(self, rule_name: str):
+        with self.lock:
+            before = len(self.auto_paused_fw_rules)
+            self.auto_paused_fw_rules = [
+                n for n in self.auto_paused_fw_rules if n.lower() != rule_name.lower()
+            ]
+            if len(self.auto_paused_fw_rules) != before:
+                self._save_config()
+
+    def pause_enabled_fw_rules_for_tun(self, allow_uac: bool = False):
+        """开 TUN 且延迟确认通过后调用：只暂停当前处于 Enabled 状态的托管规则。"""
+        with self.fw_lock:
+            if not allow_uac and not is_admin():
+                return False
+            rules = list_firewall_rules()
+            enabled_names = [
+                r["name"] for r in rules
+                if r.get("enabled") and (r.get("name") or "").startswith(FW_PREFIX)
+            ]
+            if enabled_names:
+                ok, paused = set_firewall_rules_enabled(enabled_names, False, allow_uac=allow_uac)
+                if not ok:
+                    return False
+                with self.lock:
+                    merged = list(dict.fromkeys(self.auto_paused_fw_rules + paused))
+                    self.auto_paused_fw_rules = merged
+                    self._tun_pause_applied = True
+                    self._save_config()
+                self.add_fw_notice(_t(
+                    f"TUN 模式已稳定开启，已自动暂停 {len(paused)} 条物理网卡 UDP 拦截规则（关 TUN 后立即恢复）",
+                    f"TUN active confirmed; auto-paused {len(paused)} physical-NIC UDP block rule(s) (auto-restores when TUN stops)",
+                ))
+            else:
+                with self.lock:
+                    self._tun_pause_applied = True
+            return True
+
+    def restore_auto_paused_fw_rules(self, reason: str = "tun_off", allow_uac: bool = False):
+        """关 TUN / 关闭联动 / 安全退出时调用：0 延迟立即恢复之前因 TUN 暂停的规则。"""
+        with self.fw_lock:
+            with self.lock:
+                to_restore = list(self.auto_paused_fw_rules)
+            if not to_restore:
+                with self.lock:
+                    self._tun_pause_applied = False
+                return True
+            if not allow_uac and not is_admin():
+                return False
+            ok, restored = set_firewall_rules_enabled(to_restore, True, allow_uac=allow_uac)
+            if not ok:
+                return False
+            with self.lock:
+                self.auto_paused_fw_rules = []
+                self._tun_pause_applied = False
+                self._save_config()
+            if reason == "tun_off" and restored:
+                self.add_fw_notice(_t(
+                    f"检测到 TUN 已关闭，已立即恢复 {len(restored)} 条物理网卡 UDP 拦截规则",
+                    f"TUN turned off; immediately restored {len(restored)} physical-NIC UDP block rule(s)",
+                ))
+            return True
+
+    def set_auto_toggle_udp(self, enabled: bool, delay_ms: int | None = None):
+        with self.lock:
+            self.cfg["auto_toggle_udp_with_tun"] = bool(enabled)
+            if delay_ms is not None:
+                self.cfg["tun_udp_allow_delay_ms"] = max(500, min(15000, int(delay_ms)))
+            self._save_config()
+            tun_now = self.tun_active
+            if enabled and tun_now:
+                # 立即进入延迟确认窗口
+                self._tun_up_since = time.monotonic()
+                self._tun_pause_applied = False
+            elif not enabled:
+                self._tun_up_since = None
+
+        if not enabled:
+            self.restore_auto_paused_fw_rules(reason="toggle_off", allow_uac=True)
+        return True
 
     def rebuild_pac(self, apply_registry=True):
         with self.lock:
@@ -842,60 +1038,125 @@ class HelperState:
 
     def status_dict(self):
         with self.lock:
+            auto_toggle = bool(self.cfg.get("auto_toggle_udp_with_tun", True))
+            delay_ms = int(self.cfg.get("tun_udp_allow_delay_ms", 2500))
+            pending_allow = (
+                auto_toggle
+                and self.tun_active
+                and not self._tun_pause_applied
+                and self._tun_up_since is not None
+            )
             return {
                 "mode": self.current_mode,
                 "manual_paused": self.manual_paused,
                 "tun_active": self.tun_active,
-                "tun_interfaces": self.tun_interfaces,
-                "connected_interfaces": self.connected_interfaces,
+                "tun_interfaces": list(self.tun_interfaces),
+                "connected_interfaces": list(self.connected_interfaces),
                 "pac_version": self.pac_version,
                 "pac_size_kb": round(self.pac_size_kb, 1),
                 "pac_url": self.pac_url(),
                 # 保持 "(未检测到日志)" 作为固定标识，由前端 ui/index.html 按所选语言渲染
                 "log_file": os.path.basename(self.current_log_file) if self.current_log_file else "(未检测到日志)",
+                "auto_toggle_udp_with_tun": auto_toggle,
+                "tun_udp_allow_delay_ms": delay_ms,
+                "udp_auto_paused": len(self.auto_paused_fw_rules) > 0,
+                "auto_paused_fw_rules": list(self.auto_paused_fw_rules),
+                "tun_udp_pending_allow": pending_allow,
             }
 
 
 def tun_monitor_loop(state: HelperState):
     keywords = [k.lower() for k in state.cfg["tun_keywords"]]
     while not state.stop_event.is_set():
-        connected = get_connected_interfaces()
-        tuns = [name for name in connected if any(k in name.lower() for k in keywords)]
+        infos = get_connected_interface_infos()
+        connected = [name for name, _ in infos]
+        tuns = [name for name, desc in infos if is_tun_interface(name, desc, keywords)]
         tun_set = set(tuns)
         physical = [n for n in connected if n not in tun_set]
-        new_nics = []
-        should_sync = False
+        tun_now = len(tuns) > 0
 
+        nics_to_sync = []
+        is_startup_sync = False
+        need_restore_udp = False
+        need_pause_udp = False
+
+        now = time.monotonic()
         with state.lock:
             state.connected_interfaces = connected
             state.tun_interfaces = tuns
-            state.tun_active = len(tuns) > 0
+            state.tun_active = tun_now
+
             if not state._physical_baseline_ready:
                 state._physical_baseline_ready = True
+                # 启动首次即核对并补齐当前在线物理网卡，避免上次规则漏绑新网卡
+                if physical:
+                    nics_to_sync = list(physical)
+                    is_startup_sync = True
             else:
                 new_nics = [n for n in physical if n not in state._last_physical_interfaces]
+                if new_nics:
+                    sig = (
+                        "|".join(sorted(n.lower() for n in new_nics))
+                        + "::"
+                        + "|".join(sorted(n.lower() for n in physical))
+                    )
+                    if sig != state._last_sync_sig or (now - state._last_sync_ts) > 6.0:
+                        state._last_sync_sig = sig
+                        state._last_sync_ts = now
+                        nics_to_sync = new_nics
+
             state._last_physical_interfaces = set(physical)
 
-            if new_nics:
-                sig = "|".join(sorted(n.lower() for n in new_nics)) + "::" + "|".join(sorted(n.lower() for n in physical))
-                now = time.monotonic()
-                if sig != state._last_sync_sig or (now - state._last_sync_ts) > 6.0:
-                    state._last_sync_sig = sig
-                    state._last_sync_ts = now
-                    should_sync = True
+            # 非对称延迟状态机：关 TUN 0 延迟立即恢复；开 TUN 延迟确认后再放行
+            auto_toggle = bool(state.cfg.get("auto_toggle_udp_with_tun", True))
+            delay_sec = int(state.cfg.get("tun_udp_allow_delay_ms", 2500)) / 1000.0
 
-        if should_sync and new_nics:
-            added_rules, progs = sync_new_interfaces_to_existing_rules(new_nics, physical)
-            if added_rules:
-                msg = _t(
-                    f"检测到新物理网卡 [{', '.join(new_nics)}]，已自动为 {', '.join(sorted(set(progs)))} 补建 UDP 防火墙规则",
-                    f"Detected new physical NIC(s) [{', '.join(new_nics)}]; auto-updated UDP firewall rules for {', '.join(sorted(set(progs)))}",
+            if not tun_now:
+                state._tun_up_since = None
+                state._tun_pause_applied = False
+                if state.auto_paused_fw_rules:
+                    need_restore_udp = True
+            elif auto_toggle:
+                if state._tun_up_since is None:
+                    state._tun_up_since = now
+                if not state._tun_pause_applied and (now - state._tun_up_since) >= delay_sec:
+                    need_pause_udp = True
+            else:
+                state._tun_up_since = None
+                if state.auto_paused_fw_rules:
+                    need_restore_udp = True
+
+        # 1) 优先恢复被暂停的 UDP 拦截（关 TUN 0 延迟，最高优先级）
+        if need_restore_udp:
+            state.restore_auto_paused_fw_rules(reason="tun_off", allow_uac=False)
+
+        # 2) 启动补齐或新物理网卡增量补建（保留离线物理网卡与原 Enabled 状态）
+        if nics_to_sync:
+            with state.fw_lock:
+                added_rules, progs = sync_new_interfaces_to_existing_rules(
+                    nics_to_sync, tuns, keywords, allow_uac=False
                 )
-                with state.lock:
-                    state.pending_fw_notices.append(msg)
+            if added_rules:
+                nics_text = ", ".join(nics_to_sync)
+                progs_text = ", ".join(sorted(set(progs)))
+                if is_startup_sync:
+                    msg = _t(
+                        f"启动自检发现物理网卡 [{nics_text}] 未覆盖，已自动为 {progs_text} 补齐 UDP 防火墙规则",
+                        f"Startup check found uncovered physical NIC(s) [{nics_text}]; updated UDP firewall rules for {progs_text}",
+                    )
+                else:
+                    msg = _t(
+                        f"检测到新物理网卡 [{nics_text}]，已自动为 {progs_text} 补建 UDP 防火墙规则",
+                        f"Detected new physical NIC(s) [{nics_text}]; auto-updated UDP firewall rules for {progs_text}",
+                    )
+                state.add_fw_notice(msg)
+
+        # 3) 开 TUN 稳定满延迟窗口后放行托管 UDP 拦截规则
+        if need_pause_udp:
+            state.pause_enabled_fw_rules_for_tun(allow_uac=False)
 
         state.sync_mode()
-        state.stop_event.wait(1.5)
+        state.stop_event.wait(1.0)
 
 
 def parse_log_line(line: str, is_error_log: bool = False):
@@ -1079,11 +1340,23 @@ def make_handler(state: HelperState, server_ref: list, tray_ref: list):
                 return
 
             if path == "/api/firewall":
+                with state.lock:
+                    paused_set = {n.lower() for n in state.auto_paused_fw_rules}
+                    auto_toggle = bool(state.cfg.get("auto_toggle_udp_with_tun", True))
+                    delay_ms = int(state.cfg.get("tun_udp_allow_delay_ms", 2500))
+                rules = list_firewall_rules()
+                for r in rules:
+                    r["auto_paused"] = (not r.get("enabled", True)) and ((r.get("name") or "").lower() in paused_set)
                 self._send_json({
                     "is_admin": is_admin(),
                     "physical_interfaces": state.physical_interfaces(),
-                    "rules": list_firewall_rules(),
+                    "rules": rules,
                     "notices": state.consume_fw_notices(),
+                    "auto_toggle_udp_with_tun": auto_toggle,
+                    "tun_udp_allow_delay_ms": delay_ms,
+                    "udp_auto_paused": len(paused_set) > 0,
+                    "auto_paused_fw_rules": list(state.auto_paused_fw_rules),
+                    "detected_browsers": detect_browsers(),
                 })
                 return
 
@@ -1139,8 +1412,34 @@ def make_handler(state: HelperState, server_ref: list, tray_ref: list):
                 return
 
             if path == "/api/firewall":
-                ok, msg = add_firewall_rule(body.get("program", ""), body.get("interfaces", []))
+                with state.fw_lock:
+                    with state.lock:
+                        should_create_paused = (
+                            bool(state.cfg.get("auto_toggle_udp_with_tun", True))
+                            and state.tun_active
+                            and state._tun_pause_applied
+                        )
+                    ok, msg = add_firewall_rule(
+                        body.get("program", ""),
+                        body.get("interfaces", []),
+                        enabled=not should_create_paused,
+                    )
+                    if ok:
+                        if should_create_paused:
+                            with state.lock:
+                                if msg not in state.auto_paused_fw_rules:
+                                    state.auto_paused_fw_rules.append(msg)
+                                    state._save_config()
+                        else:
+                            state.remove_from_auto_paused(msg)
                 self._send_json({"ok": ok, "message": msg}, 200 if ok else 400)
+                return
+
+            if path == "/api/firewall/auto-toggle":
+                enabled = bool(body.get("enabled", True))
+                delay_ms = body.get("delay_ms")
+                state.set_auto_toggle_udp(enabled, delay_ms=delay_ms)
+                self._send_json({"ok": True, "status": state.status_dict()})
                 return
 
             if path == "/api/mode":
@@ -1165,7 +1464,13 @@ def make_handler(state: HelperState, server_ref: list, tray_ref: list):
             body = self._read_json()
 
             if path == "/api/firewall":
-                ok, msg = toggle_firewall_rule(body.get("name", ""), bool(body.get("enabled", True)))
+                name = body.get("name", "")
+                enabled = bool(body.get("enabled", True))
+                with state.fw_lock:
+                    ok, msg = toggle_firewall_rule(name, enabled)
+                    if ok:
+                        # 手动操作后移出自动暂停列表，尊重用户手动意图
+                        state.remove_from_auto_paused(name)
                 self._send_json({"ok": ok, "message": msg}, 200 if ok else 400)
                 return
 
@@ -1181,7 +1486,11 @@ def make_handler(state: HelperState, server_ref: list, tray_ref: list):
                 return
 
             if path == "/api/firewall":
-                ok, msg = delete_firewall_rule(body.get("name", ""))
+                name = body.get("name", "")
+                with state.fw_lock:
+                    ok, msg = delete_firewall_rule(name)
+                    if ok:
+                        state.remove_from_auto_paused(name)
                 self._send_json({"ok": ok, "message": msg}, 200 if ok else 400)
                 return
 
@@ -1202,6 +1511,11 @@ def shutdown_all(state: HelperState, httpd, tray_icon=None):
     if state.stop_event.is_set():
         return
     state.stop_event.set()
+    # 安全退出前若规则处于 TUN 自动放行状态，先恢复拦截，避免关 TUN 后裸奔
+    try:
+        state.restore_auto_paused_fw_rules(reason="shutdown", allow_uac=False)
+    except Exception:
+        pass
     clear_system_pac()
     if httpd:
         threading.Thread(target=httpd.shutdown, daemon=True).start()
@@ -1219,17 +1533,34 @@ class QuietHTTPServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+def open_in_browser(url: str):
+    candidates = [
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Google\Chrome\Application\chrome.exe"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Google\Chrome\Application\chrome.exe"),
+    ]
+    for chrome in candidates:
+        if chrome and os.path.isfile(chrome):
+            try:
+                subprocess.Popen([chrome, url], close_fds=True)
+                return
+            except Exception:
+                pass
+    webbrowser.open(url)
+
+
 def main():
     if relaunch_as_admin():
         return
 
     mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\v2helper_single_instance")
     if ctypes.windll.kernel32.GetLastError() == 183:
-        webbrowser.open("http://127.0.0.1:18080/")
+        open_in_browser("http://127.0.0.1:18080/")
         return
 
     state = HelperState()
     atexit.register(clear_system_pac)
+    atexit.register(lambda: state.restore_auto_paused_fw_rules(reason="atexit", allow_uac=False))
 
     server_ref = [None]
     tray_ref = [None]
@@ -1251,10 +1582,10 @@ def main():
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     if state.cfg.get("open_browser_on_start", False):
-        threading.Timer(0.6, lambda: webbrowser.open(state.ui_url())).start()
+        threading.Timer(0.6, lambda: open_in_browser(state.ui_url())).start()
 
     def on_open(icon, item):
-        webbrowser.open(state.ui_url())
+        open_in_browser(state.ui_url())
 
     def on_toggle_pause(icon, item):
         with state.lock:
