@@ -559,9 +559,10 @@ public class HelperState
 
 public class MainForm : Form
 {
-    private readonly WebView2 _webView = new() { Dock = DockStyle.Fill };
+    private WebView2? _webView;
     private readonly string _url;
     private bool _allowClose;
+    private bool _initializing;
 
     public MainForm(string url)
     {
@@ -571,25 +572,47 @@ public class MainForm : Form
         Height = 760;
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(15, 23, 42);
-        Controls.Add(_webView);
-        Load += async (_, _) =>
+    }
+
+    public async Task OpenConsoleAsync()
+    {
+        Show();
+        Activate();
+        if (_webView != null || _initializing) return;
+
+        _initializing = true;
+        try
         {
-            try
-            {
-                await _webView.EnsureCoreWebView2Async();
-                _webView.Source = new Uri(_url);
-            }
-            catch
-            {
-                Process.Start(new ProcessStartInfo(_url) { UseShellExecute = true });
-                Hide();
-            }
-        };
+            var wv = new WebView2 { Dock = DockStyle.Fill };
+            Controls.Add(wv);
+            _webView = wv;
+            await wv.EnsureCoreWebView2Async();
+            wv.Source = new Uri(_url);
+        }
+        catch
+        {
+            ReleaseWebView();
+            Process.Start(new ProcessStartInfo(_url) { UseShellExecute = true });
+            Hide();
+        }
+        finally
+        {
+            _initializing = false;
+        }
+    }
+
+    private void ReleaseWebView()
+    {
+        if (_webView == null) return;
+        Controls.Remove(_webView);
+        _webView.Dispose();
+        _webView = null;
     }
 
     public void ForceClose()
     {
         _allowClose = true;
+        ReleaseWebView();
         Close();
     }
 
@@ -599,8 +622,10 @@ public class MainForm : Form
         {
             e.Cancel = true;
             Hide();
+            ReleaseWebView();
             return;
         }
+        ReleaseWebView();
         base.OnFormClosing(e);
     }
 }
@@ -784,7 +809,7 @@ internal static class Program
         var openItem = new ToolStripMenuItem(
             L10n.T("打开控制台", "Open Console"),
             null,
-            (_, _) => { mainForm.Show(); mainForm.Activate(); });
+            (_, _) => _ = mainForm.OpenConsoleAsync());
         var browserItem = new ToolStripMenuItem(
             L10n.T("在浏览器中打开", "Open in Browser"),
             null,
@@ -814,10 +839,10 @@ internal static class Program
             ContextMenuStrip = menu,
             Visible = true
         };
-        tray.DoubleClick += (_, _) => { mainForm.Show(); mainForm.Activate(); };
+        tray.DoubleClick += (_, _) => _ = mainForm.OpenConsoleAsync();
 
         if (state.Cfg.OpenBrowserOnStart)
-            mainForm.Show();
+            _ = mainForm.OpenConsoleAsync();
 
         Application.Run();
         SystemServices.ClearSystemPac();
