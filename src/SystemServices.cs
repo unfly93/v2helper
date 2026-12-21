@@ -10,10 +10,10 @@ namespace V2Helper;
 
 public static class SystemServices
 {
-    public const string FwPrefix = V2Helper_NoPhysUDP_;
-    private const string RegPath = @SoftwareMicrosoftWindowsCurrentVersionInternet Settings;
+    public const string FwPrefix = "V2Helper_NoPhysUDP_";
+    private const string RegPath = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
-    [DllImport(wininet.dll, SetLastError = true)]
+    [DllImport("wininet.dll", SetLastError = true)]
     private static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
 
     public static bool IsAdmin()
@@ -34,10 +34,10 @@ public static class SystemServices
 
     public static void SetSystemPac(string pacUrl)
     {
-        using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable true);
+        using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable: true);
         if (key == null) return;
-        key.SetValue(ProxyEnable, 0, RegistryValueKind.DWord);
-        key.SetValue(AutoConfigURL, pacUrl, RegistryValueKind.String);
+        key.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
+        key.SetValue("AutoConfigURL", pacUrl, RegistryValueKind.String);
         RefreshWinInet();
     }
 
@@ -45,40 +45,59 @@ public static class SystemServices
     {
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable true);
-            key.DeleteValue(AutoConfigURL, throwOnMissingValue false);
+            using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable: true);
+            key?.DeleteValue("AutoConfigURL", throwOnMissingValue: false);
             RefreshWinInet();
         }
         catch { }
     }
 
-    public static Liststring GetConnectedInterfaces()
+    public static string DetectV2RayNDir()
+    {
+        foreach (var p in Process.GetProcessesByName("v2rayN"))
+        {
+            try
+            {
+                string? exePath = p.MainModule?.FileName;
+                if (!string.IsNullOrWhiteSpace(exePath))
+                {
+                    string? dir = Path.GetDirectoryName(exePath);
+                    if (!string.IsNullOrWhiteSpace(dir)) return dir;
+                }
+            }
+            catch { }
+            finally { p.Dispose(); }
+        }
+        return "";
+    }
+
+    public static List<string> GetConnectedInterfaces()
     {
         try
         {
             return NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n = n.OperationalStatus == OperationalStatus.Up &&
+                .Where(n => n.OperationalStatus == OperationalStatus.Up &&
                             n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
-                .Select(n = n.Name)
+                .Select(n => n.Name)
                 .Distinct()
                 .ToList();
         }
         catch { return []; }
     }
 
-    public static Listobject ListRunningProcesses()
+    public static List<object> ListRunningProcesses()
     {
-        var seen = new HashSetstring(StringComparer.OrdinalIgnoreCase);
-        var list = new List(string Name, string Path)();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var list = new List<(string Name, string Path)>();
 
         foreach (var p in Process.GetProcesses())
         {
             try
             {
-                string path = p.MainModule.FileName;
+                string? path = p.MainModule?.FileName;
                 if (string.IsNullOrWhiteSpace(path)) continue;
                 string low = path.ToLowerInvariant();
-                if (low.StartsWith(@cwindowssystem32)  low.StartsWith(@cwindowssyswow64)) continue;
+                if (low.StartsWith(@"c:\windows\system32") || low.StartsWith(@"c:\windows\syswow64")) continue;
                 if (seen.Add(path))
                     list.Add((p.ProcessName, path));
             }
@@ -86,24 +105,24 @@ public static class SystemServices
             finally { p.Dispose(); }
         }
 
-        return list.OrderBy(x = x.Name, StringComparer.OrdinalIgnoreCase)
-                   .Select(x = (object)new { name = x.Name, path = x.Path })
+        return list.OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+                   .Select(x => (object)new { name = x.Name, path = x.Path })
                    .ToList();
     }
 
-    public static Listobject ListFirewallRules()
+    public static List<object> ListFirewallRules()
     {
-        var result = new Listobject();
+        var result = new List<object>();
         try
         {
-            Type policyType = Type.GetTypeFromProgID(HNetCfg.FwPolicy2);
+            Type? policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
             if (policyType == null) return result;
             dynamic policy = Activator.CreateInstance(policyType)!;
             foreach (dynamic rule in policy.Rules)
             {
-                string name = rule.Name  ;
+                string name = rule.Name ?? "";
                 if (!name.StartsWith(FwPrefix, StringComparison.OrdinalIgnoreCase)) continue;
-                var ifaces = new Liststring();
+                var ifaces = new List<string>();
                 if (rule.Interfaces is object[] arr)
                 {
                     foreach (var item in arr)
@@ -113,7 +132,7 @@ public static class SystemServices
                 {
                     name,
                     enabled = (bool)rule.Enabled,
-                    program = (string)(rule.ApplicationName  ),
+                    program = (string)(rule.ApplicationName ?? ""),
                     interfaces = ifaces
                 });
             }
@@ -122,88 +141,88 @@ public static class SystemServices
         return result;
     }
 
-    private static string PsQuote(string s) = ' + s.Replace(', '') + ';
+    private static string PsQuote(string s) => "'" + s.Replace("'", "''") + "'";
 
     private static void RunElevatedPowerShell(string script)
     {
-        string wrapped = [Console]OutputEncoding = [System.Text.Encoding]UTF8;n + script;
+        string wrapped = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\n" + script;
         string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(wrapped));
-        var psi = new ProcessStartInfo(powershell.exe)
+        var psi = new ProcessStartInfo("powershell.exe")
         {
-            Arguments = $-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded},
+            Arguments = $"-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}",
             UseShellExecute = true,
-            Verb = runas,
+            Verb = "runas",
             WindowStyle = ProcessWindowStyle.Hidden
         };
-        using var proc = Process.Start(psi)  throw new Exception(无法启动提权进程);
+        using var proc = Process.Start(psi) ?? throw new Exception("无法启动提权进程");
         proc.WaitForExit(20000);
-        if (proc.ExitCode != 0) throw new Exception($PowerShell 退出码 {proc.ExitCode});
+        if (proc.ExitCode != 0) throw new Exception($"PowerShell 退出码: {proc.ExitCode}");
     }
 
-    public static (bool Ok, string Message) AddFirewallRule(string programPath, Liststring interfaces)
+    public static (bool Ok, string Message) AddFirewallRule(string programPath, List<string> interfaces)
     {
-        string prog = programPath.Trim().Trim('', ''');
-        if (string.IsNullOrWhiteSpace(prog)  !prog.EndsWith(.exe, StringComparison.OrdinalIgnoreCase))
-            return (false, 请输入有效的 .exe 程序路径);
+        string prog = programPath.Trim().Trim('"', '\'');
+        if (string.IsNullOrWhiteSpace(prog) || !prog.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            return (false, "请输入有效的 .exe 程序路径");
         if (interfaces.Count == 0)
-            return (false, 请至少选择一个物理网卡);
+            return (false, "请至少选择一个物理网卡");
 
         string exeName = Path.GetFileNameWithoutExtension(prog);
         string hash = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(prog.ToLowerInvariant())))[..6].ToLowerInvariant();
-        string ruleName = ${FwPrefix}{exeName}_{hash};
+        string ruleName = $"{FwPrefix}{exeName}_{hash}";
 
         try
         {
             if (IsAdmin())
             {
-                dynamic policy = Activator.CreateInstance(Type.GetTypeFromProgID(HNetCfg.FwPolicy2)!)!;
+                dynamic policy = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2")!)!;
                 try { policy.Rules.Remove(ruleName); } catch { }
-                dynamic rule = Activator.CreateInstance(Type.GetTypeFromProgID(HNetCfg.FWRule)!)!;
+                dynamic rule = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FWRule")!)!;
                 rule.Name = ruleName;
-                rule.Direction = 2;  Outbound
-                rule.Action = 0;     Block
-                rule.Protocol = 17;  UDP
+                rule.Direction = 2; // Outbound
+                rule.Action = 0;    // Block
+                rule.Protocol = 17; // UDP
                 rule.ApplicationName = prog;
-                rule.Interfaces = interfaces.Castobject().ToArray();
-                rule.Profiles = 0x7fffffff;  All
+                rule.Interfaces = interfaces.Cast<object>().ToArray();
+                rule.Profiles = 0x7fffffff; // All
                 rule.Enabled = true;
                 policy.Rules.Add(rule);
             }
             else
             {
-                string ifArr = @( + string.Join(,, interfaces.Select(PsQuote)) + );
+                string ifArr = "@(" + string.Join(",", interfaces.Select(PsQuote)) + ")";
                 string ps =
-                    $Remove-NetFirewallRule -DisplayName {PsQuote(ruleName)} -ErrorAction SilentlyContinue;  +
-                    $New-NetFirewallRule -DisplayName {PsQuote(ruleName)} -Direction Outbound -Action Block -Protocol UDP  +
-                    $-Program {PsQuote(prog)} -InterfaceAlias {ifArr} -Profile Any  Out-Null;
+                    $"Remove-NetFirewallRule -DisplayName {PsQuote(ruleName)} -ErrorAction SilentlyContinue; " +
+                    $"New-NetFirewallRule -DisplayName {PsQuote(ruleName)} -Direction Outbound -Action Block -Protocol UDP " +
+                    $"-Program {PsQuote(prog)} -InterfaceAlias {ifArr} -Profile Any | Out-Null";
                 RunElevatedPowerShell(ps);
             }
             return (true, ruleName);
         }
         catch (Exception ex)
         {
-            return (false, $添加失败 {ex.Message});
+            return (false, $"添加失败: {ex.Message}");
         }
     }
 
     public static (bool Ok, string Message) ToggleFirewallRule(string ruleName, bool enabled)
     {
         if (!ruleName.StartsWith(FwPrefix, StringComparison.OrdinalIgnoreCase))
-            return (false, 仅允许操作本工具创建的规则);
+            return (false, "仅允许操作本工具创建的规则");
         try
         {
             if (IsAdmin())
             {
-                dynamic policy = Activator.CreateInstance(Type.GetTypeFromProgID(HNetCfg.FwPolicy2)!)!;
+                dynamic policy = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2")!)!;
                 dynamic rule = policy.Rules.Item(ruleName);
                 rule.Enabled = enabled;
             }
             else
             {
-                string val = enabled  True  False;
-                RunElevatedPowerShell($Set-NetFirewallRule -DisplayName {PsQuote(ruleName)} -Enabled {val});
+                string val = enabled ? "True" : "False";
+                RunElevatedPowerShell($"Set-NetFirewallRule -DisplayName {PsQuote(ruleName)} -Enabled {val}");
             }
-            return (true, ok);
+            return (true, "ok");
         }
         catch (Exception ex) { return (false, ex.Message); }
     }
@@ -211,19 +230,19 @@ public static class SystemServices
     public static (bool Ok, string Message) DeleteFirewallRule(string ruleName)
     {
         if (!ruleName.StartsWith(FwPrefix, StringComparison.OrdinalIgnoreCase))
-            return (false, 仅允许删除本工具创建的规则);
+            return (false, "仅允许删除本工具创建的规则");
         try
         {
             if (IsAdmin())
             {
-                dynamic policy = Activator.CreateInstance(Type.GetTypeFromProgID(HNetCfg.FwPolicy2)!)!;
+                dynamic policy = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2")!)!;
                 policy.Rules.Remove(ruleName);
             }
             else
             {
-                RunElevatedPowerShell($Remove-NetFirewallRule -DisplayName {PsQuote(ruleName)} -ErrorAction SilentlyContinue);
+                RunElevatedPowerShell($"Remove-NetFirewallRule -DisplayName {PsQuote(ruleName)} -ErrorAction SilentlyContinue");
             }
-            return (true, ok);
+            return (true, "ok");
         }
         catch (Exception ex) { return (false, ex.Message); }
     }

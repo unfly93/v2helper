@@ -24,17 +24,20 @@ import pystray
 from PIL import Image, ImageDraw
 
 BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "config.json"
-RULES_PATH = BASE_DIR / "rules.json"
+# 兼容脚本位于 python/ 子目录时的项目根目录查找
+ROOT_DIR = BASE_DIR.parent if (BASE_DIR.parent / "ui" / "index.html").exists() else BASE_DIR
+CONFIG_PATH = ROOT_DIR / "config.json"
+RULES_PATH = ROOT_DIR / "rules.json"
 CHINA_PATH = BASE_DIR / "china_domains.txt"
-UI_INDEX_PATH = BASE_DIR / "ui" / "index.html"
+UI_INDEX_PATH = ROOT_DIR / "ui" / "index.html"
 FW_PREFIX = "V2Helper_NoPhysUDP_"
-MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB 自动截断阈值
+MAX_LOG_BYTES = 10 * 1024 * 1024
 
 DEFAULT_CONFIG = {
-    "log_dir": r"D:\unfly\v2rayN\guiLogs",
+    "v2rayn_dir": "",
+    "log_dir": "",
     "log_prefix": "Vaccess_",
-    "geosite_path": r"D:\unfly\v2rayN\bin\geosite.dat",
+    "geosite_path": "",
     "geosite_tags": ["CN", "APPLE-CN"],
     "proxy_host": "127.0.0.1",
     "proxy_port": 10808,
@@ -63,8 +66,6 @@ ERROR_LOG_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-
-# ---------------- 纯 Python 解析 geosite.dat (Protobuf) ----------------
 
 def _read_varint(buf: bytes, pos: int):
     result = 0
@@ -196,43 +197,6 @@ def build_bloom_filter(suffix_list: list[str], full_list: list[str], fp_rate: fl
     return m, k, b64
 
 
-def load_china_domains(cfg: dict):
-    geosite_path = cfg.get("geosite_path", "")
-    tags = cfg.get("geosite_tags", ["CN"])
-    if geosite_path and os.path.isfile(geosite_path):
-        try:
-            return parse_geosite_dat(geosite_path, tags)
-        except Exception:
-            pass
-
-    if not CHINA_PATH.exists():
-        CHINA_PATH.write_text("\n".join(DEFAULT_CHINA_DOMAINS) + "\n", encoding="utf-8")
-    china = [
-        line.strip().lower()
-        for line in CHINA_PATH.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
-    return china, []
-
-
-def load_or_init_files():
-    if not CONFIG_PATH.exists():
-        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2, ensure_ascii=False), encoding="utf-8")
-    cfg = {**DEFAULT_CONFIG, **json.loads(CONFIG_PATH.read_text(encoding="utf-8"))}
-
-    if not RULES_PATH.exists():
-        RULES_PATH.write_text(
-            json.dumps({"force_proxy": [], "force_direct": []}, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-    rules = json.loads(RULES_PATH.read_text(encoding="utf-8"))
-    rules.setdefault("force_proxy", [])
-    rules.setdefault("force_direct", [])
-
-    china_suffix, china_full = load_china_domains(cfg)
-    return cfg, rules, china_suffix, china_full
-
-
 def normalize_domain(raw: str) -> str:
     s = raw.strip().lower()
     if not s:
@@ -243,8 +207,6 @@ def normalize_domain(raw: str) -> str:
         s = s.split("/")[0].split(":")[0]
     return s.strip(".")
 
-
-# ---------------- Windows 系统代理、网卡检测 & 防火墙管理 ----------------
 
 REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 
@@ -336,6 +298,17 @@ def _run_ps(script: str, require_admin: bool = False, timeout: int = 20):
 
 def _ps_quote(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
+
+
+def detect_v2rayn_dir() -> str:
+    ps = "(Get-Process -Name v2rayN -ErrorAction SilentlyContinue | Where-Object { $_.Path } | Select-Object -First 1).Path"
+    try:
+        exe_path = _run_ps(ps, require_admin=False, timeout=6).strip()
+        if exe_path and os.path.isfile(exe_path):
+            return os.path.dirname(exe_path)
+    except Exception:
+        pass
+    return ""
 
 
 def list_running_processes():
@@ -440,13 +413,34 @@ def delete_firewall_rule(rule_name: str):
         return False, str(e)
 
 
-# ---------------- 核心状态容器 ----------------
-
 class HelperState:
     def __init__(self):
-        self.cfg, self.rules, self.china_suffix, self.china_full = load_or_init_files()
-        self.bf_m, self.bf_k, self.bf_b64 = build_bloom_filter(self.china_suffix, self.china_full)
+        if not CONFIG_PATH.exists():
+            CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2, ensure_ascii=False), encoding="utf-8")
+        self.cfg = {**DEFAULT_CONFIG, **json.loads(CONFIG_PATH.read_text(encoding="utf-8"))}
+
+        if not self.cfg.get("v2rayn_dir") and not self.cfg.get("log_dir") and not self.cfg.get("geosite_path"):
+            detected = detect_v2rayn_dir()
+            if detected:
+                self.cfg["v2rayn_dir"] = detected
+                self._save_config()
+
+        if not RULES_PATH.exists():
+            RULES_PATH.write_text(
+                json.dumps({"force_proxy": [], "force_direct": []}, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        self.rules = json.loads(RULES_PATH.read_text(encoding="utf-8"))
+        self.rules.setdefault("force_proxy", [])
+        self.rules.setdefault("force_direct", [])
+
         self.lock = threading.RLock()
+        self.config_version = 0
+        self.china_suffix = []
+        self.china_full = []
+        self.bf_m = 64
+        self.bf_k = 1
+        self.bf_b64 = ""
         self.pac_version = 1
         self.pac_script = ""
         self.pac_size_kb = 0.0
@@ -459,7 +453,76 @@ class HelperState:
         self.logs = deque(maxlen=500)
         self.subscribers = set()
         self.stop_event = threading.Event()
-        self.rebuild_pac(apply_registry=False)
+        self.reload_geosite(apply_registry=False)
+
+    def _save_config(self):
+        CONFIG_PATH.write_text(json.dumps(self.cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def resolve_log_dir(self) -> str:
+        with self.lock:
+            if self.cfg.get("log_dir"):
+                return self.cfg["log_dir"]
+            if self.cfg.get("v2rayn_dir"):
+                return os.path.join(self.cfg["v2rayn_dir"], "guiLogs")
+            return ""
+
+    def resolve_geosite_path(self) -> str:
+        with self.lock:
+            if self.cfg.get("geosite_path"):
+                return self.cfg["geosite_path"]
+            if self.cfg.get("v2rayn_dir"):
+                return os.path.join(self.cfg["v2rayn_dir"], "bin", "geosite.dat")
+            return ""
+
+    def reload_geosite(self, apply_registry=True):
+        geosite_path = self.resolve_geosite_path()
+        tags = self.cfg.get("geosite_tags", ["CN", "APPLE-CN"])
+        suffix, full = list(DEFAULT_CHINA_DOMAINS), []
+        if geosite_path and os.path.isfile(geosite_path):
+            try:
+                suffix, full = parse_geosite_dat(geosite_path, tags)
+            except Exception:
+                pass
+        elif CHINA_PATH.exists():
+            suffix = [
+                line.strip().lower()
+                for line in CHINA_PATH.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+
+        m, k, b64 = build_bloom_filter(suffix, full)
+        with self.lock:
+            self.china_suffix = suffix
+            self.china_full = full
+            self.bf_m, self.bf_k, self.bf_b64 = m, k, b64
+        self.rebuild_pac(apply_registry=apply_registry)
+
+    def update_v2rayn_dir(self, raw_dir: str):
+        d = raw_dir.strip().strip('"').strip("'")
+        if d.lower().endswith(".exe"):
+            d = os.path.dirname(d)
+        if not d or not os.path.isdir(d):
+            return False, "目录不存在，请检查路径"
+        with self.lock:
+            self.cfg["v2rayn_dir"] = d
+            self.cfg["log_dir"] = ""
+            self.cfg["geosite_path"] = ""
+            self._save_config()
+            self.config_version += 1
+        self.reload_geosite(apply_registry=True)
+        return True, "已保存并热重载 geosite 与日志监听"
+
+    def config_dict(self):
+        with self.lock:
+            log_dir = self.resolve_log_dir()
+            geo_path = self.resolve_geosite_path()
+            return {
+                "v2rayn_dir": self.cfg.get("v2rayn_dir", ""),
+                "log_dir": log_dir,
+                "geosite_path": geo_path,
+                "log_dir_exists": bool(log_dir and os.path.isdir(log_dir)),
+                "geosite_exists": bool(geo_path and os.path.isfile(geo_path)),
+            }
 
     def pac_url(self):
         return f"http://{self.cfg['listen_host']}:{self.cfg['listen_port']}/proxy.pac?v={self.pac_version}"
@@ -568,10 +631,7 @@ class HelperState:
 
     def save_rules(self):
         with self.lock:
-            RULES_PATH.write_text(
-                json.dumps(self.rules, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            RULES_PATH.write_text(json.dumps(self.rules, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def add_rule(self, list_name: str, raw_domain: str):
         domain = normalize_domain(raw_domain)
@@ -626,8 +686,6 @@ class HelperState:
             }
 
 
-# ---------------- 后台线程：TUN 监控 & 日志追踪 ----------------
-
 def tun_monitor_loop(state: HelperState):
     keywords = [k.lower() for k in state.cfg["tun_keywords"]]
     while not state.stop_event.is_set():
@@ -673,24 +731,37 @@ def parse_log_line(line: str, is_error_log: bool = False):
 
 
 def find_latest_log_file(log_dir: str, prefix: str):
-    pattern = os.path.join(log_dir, f"{prefix}*.txt")
-    files = glob.glob(pattern)
+    if not log_dir or not os.path.isdir(log_dir):
+        return ""
+    files = glob.glob(os.path.join(log_dir, f"{prefix}*.txt"))
     return max(files) if files else ""
 
 
 def log_tail_loop(state: HelperState):
-    log_dir = state.cfg["log_dir"]
     access_prefix = state.cfg["log_prefix"]
     error_prefix = "Verror_"
     current_path = ""
     current_is_error = False
+    seen_cfg_ver = -1
     fh = None
 
     while not state.stop_event.is_set():
         want_error = state.tun_active
         prefix = error_prefix if want_error else access_prefix
-        latest = find_latest_log_file(log_dir, prefix)
+        log_dir = state.resolve_log_dir()
+        with state.lock:
+            cfg_ver = state.config_version
 
+        if cfg_ver != seen_cfg_ver:
+            seen_cfg_ver = cfg_ver
+            if fh:
+                fh.close()
+                fh = None
+            current_path = ""
+            with state.lock:
+                state.current_log_file = ""
+
+        latest = find_latest_log_file(log_dir, prefix)
         if latest and (latest != current_path or want_error != current_is_error):
             if fh:
                 fh.close()
@@ -712,7 +783,6 @@ def log_tail_loop(state: HelperState):
             try:
                 cur_pos = fh.tell()
                 size = os.path.getsize(current_path)
-                # 日志超过 10 MB 时尝试安全截断，防止长期挂机撑爆磁盘
                 if size > MAX_LOG_BYTES:
                     try:
                         with open(current_path, "r+", encoding="utf-8") as tf:
@@ -740,8 +810,6 @@ def log_tail_loop(state: HelperState):
     if fh:
         fh.close()
 
-
-# ---------------- HTTP & SSE 服务 ----------------
 
 def make_handler(state: HelperState, server_ref: list, tray_ref: list):
     class Handler(BaseHTTPRequestHandler):
@@ -791,6 +859,15 @@ def make_handler(state: HelperState, server_ref: list, tray_ref: list):
 
             if path == "/api/status":
                 self._send_json(state.status_dict())
+                return
+
+            if path == "/api/config":
+                self._send_json(state.config_dict())
+                return
+
+            if path == "/api/detect-v2rayn":
+                d = detect_v2rayn_dir()
+                self._send_json({"ok": bool(d), "dir": d})
                 return
 
             if path == "/api/rules":
@@ -850,6 +927,11 @@ def make_handler(state: HelperState, server_ref: list, tray_ref: list):
         def do_POST(self):
             path = urllib.parse.urlparse(self.path).path
             body = self._read_json()
+
+            if path == "/api/config":
+                ok, msg = state.update_v2rayn_dir(body.get("v2rayn_dir", ""))
+                self._send_json({"ok": ok, "message": msg, "config": state.config_dict()}, 200 if ok else 400)
+                return
 
             if path == "/api/rules":
                 ok, msg = state.add_rule(body.get("list", ""), body.get("domain", ""))
@@ -938,9 +1020,8 @@ class QuietHTTPServer(ThreadingHTTPServer):
 
 
 def main():
-    # 单实例互斥锁：防止重复启动，若已在运行则直接打开控制台
     mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\v2helper_single_instance")
-    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    if ctypes.windll.kernel32.GetLastError() == 183:
         webbrowser.open("http://127.0.0.1:18080/")
         return
 

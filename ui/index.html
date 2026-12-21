@@ -41,7 +41,7 @@
 
   details.guide {
     background: rgba(30, 41, 59, 0.7); border: 1px solid var(--border);
-    border-radius: 10px; padding: 8px 14px; margin-bottom: 12px; font-size: 12.5px;
+    border-radius: 10px; padding: 8px 14px; margin-bottom: 10px; font-size: 12.5px;
   }
   details.guide summary {
     cursor: pointer; color: var(--blue); font-weight: 600; user-select: none;
@@ -64,7 +64,7 @@
   .hint-green { border-left-color: var(--green); }
   .hint-amber { border-left-color: var(--amber); }
 
-  .bar { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+  .bar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
   input[type="text"], select {
     background: var(--card); border: 1px solid var(--border);
     color: var(--text); padding: 8px 12px; border-radius: 8px; outline: none;
@@ -127,6 +127,16 @@
   <button class="btn-danger" onclick="shutdownApp()">安全退出</button>
 </div>
 
+<details id="cfgPanel" class="guide">
+  <summary id="cfgSummary">v2rayN 目录设置（自动推导 guiLogs 与 geosite.dat）</summary>
+  <div class="bar" style="margin-top:10px;margin-bottom:6px;">
+    <input id="v2DirInput" type="text" placeholder="粘贴 v2rayN 根目录（如 D:\v2rayN），或点击右侧自动检测运行中的 v2rayN.exe" />
+    <button class="btn-proxy" onclick="detectV2Dir()">自动检测</button>
+    <button id="saveCfgBtn" class="btn-direct" onclick="saveV2Dir()">保存并热重载</button>
+  </div>
+  <div id="cfgStatus" class="meta">正在读取路径状态...</div>
+</details>
+
 <details class="guide">
   <summary>使用说明与 v2rayN 前置检查（点击展开）</summary>
   <ul>
@@ -186,7 +196,6 @@
   </div>
 </div>
 
-<!-- 物理网卡 UDP 防火墙防漏面板 -->
 <div class="panel">
   <div class="panel-head">
     <span>物理网卡 UDP 防火墙规则（防 WebRTC / QUIC 泄露）</span>
@@ -227,6 +236,55 @@ function toTargetDomain(host) {
   const last2 = parts.slice(-2).join(".");
   if (MULTI_TLD.has(last2) && parts.length >= 3) return parts.slice(-3).join(".");
   return last2;
+}
+
+async function fetchConfig() {
+  try {
+    const r = await fetch("/api/config");
+    const c = await r.json();
+    document.getElementById("v2DirInput").value = c.v2rayn_dir || "";
+    const okLog = c.log_dir_exists ? "✓ 已找到" : "✗ 未找到";
+    const okGeo = c.geosite_exists ? "✓ 已找到" : "✗ 未找到";
+    document.getElementById("cfgStatus").innerHTML =
+      `日志目录: <code>${c.log_dir || "(未配置)"}</code> (${okLog}) &nbsp;|&nbsp; geosite.dat: <code>${c.geosite_path || "(未配置)"}</code> (${okGeo})`;
+    if (!c.log_dir_exists || !c.geosite_exists) {
+      document.getElementById("cfgPanel").open = true;
+    }
+  } catch (e) {}
+}
+
+async function detectV2Dir() {
+  try {
+    const r = await fetch("/api/detect-v2rayn");
+    const d = await r.json();
+    if (d.ok && d.dir) {
+      document.getElementById("v2DirInput").value = d.dir;
+      await saveV2Dir();
+    } else {
+      alert("未检测到正在运行的 v2rayN.exe，请先启动 v2rayN 或手动粘贴目录路径。");
+    }
+  } catch (e) {}
+}
+
+async function saveV2Dir() {
+  const dir = document.getElementById("v2DirInput").value.trim();
+  if (!dir) return alert("请输入 v2rayN 根目录路径");
+  const btn = document.getElementById("saveCfgBtn");
+  btn.disabled = true;
+  btn.textContent = "重载中...";
+  try {
+    const r = await fetch("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ v2rayn_dir: dir })
+    });
+    const d = await r.json();
+    if (!d.ok) alert(d.message || "保存失败");
+    await Promise.all([fetchConfig(), fetchRules(), fetchStatus()]);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "保存并热重载";
+  }
 }
 
 async function fetchStatus() {
@@ -350,8 +408,6 @@ function renderLogs() {
     `;
   }).join("");
 }
-
-// ---------------- 防火墙面板逻辑 ----------------
 
 async function loadProcesses() {
   const sel = document.getElementById("procSelect");
@@ -483,6 +539,7 @@ function connectSSE() {
   };
 }
 
+fetchConfig();
 fetchStatus();
 fetchRules();
 loadFirewall();

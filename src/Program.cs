@@ -17,9 +17,10 @@ namespace V2Helper;
 
 public class AppConfig
 {
-    [JsonPropertyName("log_dir")] public string LogDir { get; set; } = @"D:\unfly\v2rayN\guiLogs";
+    [JsonPropertyName("v2rayn_dir")] public string V2RayNDir { get; set; } = "";
+    [JsonPropertyName("log_dir")] public string LogDir { get; set; } = "";
     [JsonPropertyName("log_prefix")] public string LogPrefix { get; set; } = "Vaccess_";
-    [JsonPropertyName("geosite_path")] public string GeositePath { get; set; } = @"D:\unfly\v2rayN\bin\geosite.dat";
+    [JsonPropertyName("geosite_path")] public string GeositePath { get; set; } = "";
     [JsonPropertyName("geosite_tags")] public List<string> GeositeTags { get; set; } = ["CN", "APPLE-CN"];
     [JsonPropertyName("proxy_host")] public string ProxyHost { get; set; } = "127.0.0.1";
     [JsonPropertyName("proxy_port")] public int ProxyPort { get; set; } = 10808;
@@ -63,10 +64,11 @@ public class HelperState
 
     public AppConfig Cfg { get; }
     public RulesData Rules { get; }
-    public int ChinaCount { get; }
-    private readonly int _bfM;
-    private readonly int _bfK;
-    private readonly string _bfB64;
+    public int ChinaCount { get; private set; }
+    private int _bfM;
+    private int _bfK;
+    private string _bfB64 = "";
+    private int _configVersion;
 
     private readonly object _lock = new();
     public int PacVersion { get; private set; } = 1;
@@ -93,20 +95,107 @@ public class HelperState
             File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new AppConfig(), JsonOpts));
         Cfg = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(ConfigPath)) ?? new AppConfig();
 
+        // 若未配置有效路径，启动时自动探测正在运行的 v2rayN.exe
+        if (string.IsNullOrWhiteSpace(Cfg.V2RayNDir) &&
+            string.IsNullOrWhiteSpace(Cfg.LogDir) &&
+            string.IsNullOrWhiteSpace(Cfg.GeositePath))
+        {
+            string detected = SystemServices.DetectV2RayNDir();
+            if (!string.IsNullOrWhiteSpace(detected))
+            {
+                Cfg.V2RayNDir = detected;
+                SaveConfig();
+            }
+        }
+
         if (!File.Exists(RulesPath))
             File.WriteAllText(RulesPath, JsonSerializer.Serialize(new RulesData(), JsonOpts));
         Rules = JsonSerializer.Deserialize<RulesData>(File.ReadAllText(RulesPath)) ?? new RulesData();
 
-        List<string> suffix = ["cn", "baidu.com", "qq.com", "taobao.com", "jd.com", "bilibili.com"];
-        List<string> full = [];
-        if (!string.IsNullOrWhiteSpace(Cfg.GeositePath) && File.Exists(Cfg.GeositePath))
+        ReloadGeoSite(applyRegistry: false);
+    }
+
+    public string ResolveLogDir()
+    {
+        lock (_lock)
         {
-            try { (suffix, full) = GeoSiteAndBloom.ParseGeoSiteDat(Cfg.GeositePath, Cfg.GeositeTags); }
+            if (!string.IsNullOrWhiteSpace(Cfg.LogDir)) return Cfg.LogDir;
+            if (!string.IsNullOrWhiteSpace(Cfg.V2RayNDir)) return Path.Combine(Cfg.V2RayNDir, "guiLogs");
+            return "";
+        }
+    }
+
+    public string ResolveGeositePath()
+    {
+        lock (_lock)
+        {
+            if (!string.IsNullOrWhiteSpace(Cfg.GeositePath)) return Cfg.GeositePath;
+            if (!string.IsNullOrWhiteSpace(Cfg.V2RayNDir)) return Path.Combine(Cfg.V2RayNDir, "bin", "geosite.dat");
+            return "";
+        }
+    }
+
+    private void SaveConfig()
+    {
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(Cfg, JsonOpts));
+    }
+
+    public void ReloadGeoSite(bool applyRegistry = true)
+    {
+        List<string> suffix = ["cn", "baidu.com", "qq.com", "taobao.com", "jd.com", "bilibili.com", "zhihu.com", "douyin.com", "163.com", "weibo.com"];
+        List<string> full = [];
+        string datPath = ResolveGeositePath();
+        if (!string.IsNullOrWhiteSpace(datPath) && File.Exists(datPath))
+        {
+            try { (suffix, full) = GeoSiteAndBloom.ParseGeoSiteDat(datPath, Cfg.GeositeTags); }
             catch { }
         }
-        ChinaCount = suffix.Count + full.Count;
-        (_bfM, _bfK, _bfB64) = GeoSiteAndBloom.BuildBloomFilter(suffix, full);
-        RebuildPac(applyRegistry: false);
+        var (m, k, b64) = GeoSiteAndBloom.BuildBloomFilter(suffix, full);
+        lock (_lock)
+        {
+            ChinaCount = suffix.Count + full.Count;
+            _bfM = m;
+            _bfK = k;
+            _bfB64 = b64;
+        }
+        RebuildPac(applyRegistry);
+    }
+
+    public (bool Ok, string Message) UpdateV2RayNDir(string rawDir)
+    {
+        string dir = rawDir.Trim().Trim('"', '\'');
+        if (dir.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            dir = Path.GetDirectoryName(dir) ?? "";
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            return (false, "目录不存在，请检查路径");
+
+        lock (_lock)
+        {
+            Cfg.V2RayNDir = dir;
+            Cfg.LogDir = "";
+            Cfg.GeositePath = "";
+            SaveConfig();
+            _configVersion++;
+        }
+        ReloadGeoSite(applyRegistry: true);
+        return (true, "已保存并热重载 geosite 与日志监听");
+    }
+
+    public object ConfigDto()
+    {
+        lock (_lock)
+        {
+            string logDir = ResolveLogDir();
+            string geoPath = ResolveGeositePath();
+            return new
+            {
+                v2rayn_dir = Cfg.V2RayNDir,
+                log_dir = logDir,
+                geosite_path = geoPath,
+                log_dir_exists = !string.IsNullOrWhiteSpace(logDir) && Directory.Exists(logDir),
+                geosite_exists = !string.IsNullOrWhiteSpace(geoPath) && File.Exists(geoPath)
+            };
+        }
     }
 
     public List<string> PhysicalInterfaces()
@@ -263,6 +352,7 @@ public class HelperState
     {
         string currentPath = "";
         bool currentIsError = false;
+        int seenCfgVer = -1;
         FileStream? fs = null;
         StreamReader? sr = null;
 
@@ -272,12 +362,24 @@ public class HelperState
             {
                 bool wantError = TunActive;
                 string prefix = wantError ? "Verror_" : Cfg.LogPrefix;
+                string logDir = ResolveLogDir();
+                int cfgVer;
+                lock (_lock) cfgVer = _configVersion;
+
                 string latest = "";
-                if (Directory.Exists(Cfg.LogDir))
+                if (!string.IsNullOrWhiteSpace(logDir) && Directory.Exists(logDir))
                 {
-                    latest = Directory.GetFiles(Cfg.LogDir, $"{prefix}*.txt")
+                    latest = Directory.GetFiles(logDir, $"{prefix}*.txt")
                                       .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase)
                                       .FirstOrDefault() ?? "";
+                }
+
+                if (cfgVer != seenCfgVer)
+                {
+                    seenCfgVer = cfgVer;
+                    sr?.Dispose(); fs?.Dispose(); sr = null; fs = null;
+                    currentPath = "";
+                    lock (_lock) CurrentLogFile = "";
                 }
 
                 if (!string.IsNullOrEmpty(latest) && (latest != currentPath || wantError != currentIsError))
@@ -469,6 +571,12 @@ internal static class Program
         });
         app.MapGet("/api/status", () => Results.Json(state.StatusDto()));
         app.MapGet("/api/rules", () => Results.Json(state.RulesDto()));
+        app.MapGet("/api/config", () => Results.Json(state.ConfigDto()));
+        app.MapGet("/api/detect-v2rayn", () =>
+        {
+            string dir = SystemServices.DetectV2RayNDir();
+            return Results.Json(new { ok = !string.IsNullOrWhiteSpace(dir), dir });
+        });
         app.MapGet("/api/firewall", () => Results.Json(new
         {
             is_admin = SystemServices.IsAdmin(),
@@ -498,6 +606,12 @@ internal static class Program
             finally { state.UnsubscribeLogs(id); }
         });
 
+        app.MapPost("/api/config", async (HttpContext ctx) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(ctx.Request.Body);
+            var (ok, msg) = state.UpdateV2RayNDir(body?.GetValueOrDefault("v2rayn_dir") ?? "");
+            return Results.Json(new { ok, message = msg, config = state.ConfigDto() }, statusCode: ok ? 200 : 400);
+        });
         app.MapPost("/api/rules", async (HttpContext ctx) =>
         {
             var body = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(ctx.Request.Body);
@@ -547,7 +661,6 @@ internal static class Program
             return Results.Json(new { ok = true });
         });
 
-        // 启动后台服务：Kestrel + 网卡事件监听 + 日志追踪
         state.RefreshInterfacesAndSync(forceApply: true);
         NetworkChange.NetworkAddressChanged += (_, _) => state.RefreshInterfacesAndSync();
         _ = Task.Run(async () =>
@@ -561,7 +674,6 @@ internal static class Program
         _ = Task.Run(() => state.RunLogTailLoopAsync());
         _ = app.RunAsync(state.Cts.Token);
 
-        // 托盘图标 + WebView2 窗口
         mainForm = new MainForm(state.UiUrl);
         var menu = new ContextMenuStrip();
         var openItem = new ToolStripMenuItem("打开控制台", null, (_, _) => { mainForm.Show(); mainForm.Activate(); });
