@@ -672,7 +672,7 @@ internal static class Program
             }
         });
         _ = Task.Run(() => state.RunLogTailLoopAsync());
-        _ = app.RunAsync(state.Cts.Token);
+        _ = app.RunAsync();
 
         mainForm = new MainForm(state.UiUrl);
         var menu = new ContextMenuStrip();

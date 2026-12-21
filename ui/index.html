@@ -38,6 +38,8 @@
   .btn-direct { border-color: rgba(34,197,94,.5); color: var(--green); }
   .btn-warn { border-color: rgba(245,158,11,.5); color: var(--amber); }
   .btn-danger { border-color: rgba(239,68,68,.5); color: var(--red); }
+  .lang-btn { color: var(--muted); font-size: 12px; padding: 6px 10px; }
+  .lang-btn .active { color: var(--blue); font-weight: 700; }
 
   details.guide {
     background: rgba(30, 41, 59, 0.7); border: 1px solid var(--border);
@@ -119,77 +121,74 @@
   <span id="modeBadge" class="badge badge-PAC">连接中...</span>
   <div>
     <div id="pacInfo" class="meta">PAC v-</div>
-    <div id="nicInfo" class="meta">已连网卡: -</div>
+    <div id="nicInfo" class="meta">-</div>
   </div>
   <div class="spacer"></div>
-  <span id="logFile" class="meta">日志: -</span>
-  <button id="togglePauseBtn" onclick="togglePause()">暂停 PAC</button>
-  <button class="btn-danger" onclick="shutdownApp()">安全退出</button>
+  <span id="logFile" class="meta">-</span>
+  <button id="langBtn" class="lang-btn" onclick="toggleLang()">中 / EN</button>
+  <button id="togglePauseBtn" onclick="togglePause()" data-i18n="pausePac">暂停 PAC</button>
+  <button class="btn-danger" onclick="shutdownApp()" data-i18n="safeExit">安全退出</button>
 </div>
 
 <details id="cfgPanel" class="guide">
-  <summary id="cfgSummary">v2rayN 目录设置（自动推导 guiLogs 与 geosite.dat）</summary>
+  <summary id="cfgSummary" data-i18n="cfgSummary">v2rayN 目录设置（自动推导 guiLogs 与 geosite.dat）</summary>
   <div class="bar" style="margin-top:10px;margin-bottom:6px;">
-    <input id="v2DirInput" type="text" placeholder="粘贴 v2rayN 根目录（如 D:\v2rayN），或点击右侧自动检测运行中的 v2rayN.exe" />
-    <button class="btn-proxy" onclick="detectV2Dir()">自动检测</button>
-    <button id="saveCfgBtn" class="btn-direct" onclick="saveV2Dir()">保存并热重载</button>
+    <input id="v2DirInput" type="text" data-i18n-placeholder="cfgPlaceholder" placeholder="粘贴 v2rayN 根目录（如 D:\v2rayN），或点击右侧自动检测运行中的 v2rayN.exe" />
+    <button class="btn-proxy" onclick="detectV2Dir()" data-i18n="autoDetect">自动检测</button>
+    <button id="saveCfgBtn" class="btn-direct" onclick="saveV2Dir()" data-i18n="saveReload">保存并热重载</button>
   </div>
-  <div id="cfgStatus" class="meta">正在读取路径状态...</div>
+  <div id="cfgStatus" class="meta" data-i18n="cfgLoading">正在读取路径状态...</div>
 </details>
 
 <details class="guide">
-  <summary>使用说明与 v2rayN 前置检查（点击展开）</summary>
+  <summary data-i18n="guideSummary">使用说明与 v2rayN 前置检查（点击展开）</summary>
   <ul>
-    <li><strong>v2rayN 系统代理设置</strong>：请保持为 <code>不改变系统代理</code>，将系统 PAC 控制权完全交给本工具，避免切节点时覆盖注册表。</li>
-    <li><strong>模式自动联动</strong>：日常关闭 TUN 时由本工具提供本地 PAC 分流；开启 v2rayN 的 TUN 模式时，本工具会自动清空系统 PAC 退让，避免双重代理。</li>
-    <li><strong>浏览器扩展</strong>：ZeroOmega 等代理扩展建议禁用或切为「系统代理」；配置好下方物理网卡 UDP 防火墙后，也可停用 WebRTC 限制扩展。</li>
-    <li><strong>TUN 实时域名调试</strong>：需在 v2rayN 中将 Core 日志等级设为 <code>info</code>，并在 TUN 设置中开启「流量探测 (Sniffing)」，即可自动从 <code>Verror_*.txt</code> 读取嗅探域名。</li>
-    <li><strong>安全退出</strong>：关闭工具时请点击右上角「安全退出」，会自动清理 Windows 系统 PAC 注册表残留。</li>
+    <li data-i18n-html="guide1"></li>
+    <li data-i18n-html="guide2"></li>
+    <li data-i18n-html="guide3"></li>
+    <li data-i18n-html="guide4"></li>
+    <li data-i18n-html="guide5"></li>
   </ul>
 </details>
 
 <div class="bar">
-  <input id="manualInput" type="text" placeholder="粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名..." />
-  <button class="btn-proxy" onclick="addManual('force_proxy')">+ 强制代理</button>
-  <button class="btn-direct" onclick="addManual('force_direct')">+ 强制直连</button>
+  <input id="manualInput" type="text" data-i18n-placeholder="manualPlaceholder" placeholder="粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名..." />
+  <button class="btn-proxy" onclick="addManual('force_proxy')" data-i18n="btnForceProxy">+ 强制代理</button>
+  <button class="btn-direct" onclick="addManual('force_direct')" data-i18n="btnForceDirect">+ 强制直连</button>
 </div>
 
 <div class="grid">
   <div class="panel panel-fixed">
     <div class="panel-head">
-      <span>实时 Xray 域名流</span>
-      <input id="filterInput" type="text" placeholder="过滤域名..." style="max-width:180px;padding:4px 8px;font-size:12px;" oninput="renderLogs()" />
+      <span data-i18n="streamTitle">实时 Xray 域名流</span>
+      <input id="filterInput" type="text" data-i18n-placeholder="filterPlaceholder" placeholder="过滤域名..." style="max-width:180px;padding:4px 8px;font-size:12px;" oninput="renderLogs()" />
       <label class="meta" style="display:flex;align-items:center;gap:4px;cursor:pointer;">
-        <input id="rootMode" type="checkbox" checked /> 一键加根域名
+        <input id="rootMode" type="checkbox" checked /> <span data-i18n="rootDomain">一键加根域名</span>
       </label>
       <label class="meta" style="display:flex;align-items:center;gap:4px;cursor:pointer;">
-        <input id="domainOnly" type="checkbox" checked onchange="renderLogs()" /> 仅看域名
+        <input id="domainOnly" type="checkbox" checked onchange="renderLogs()" /> <span data-i18n="domainOnly">仅看域名</span>
       </label>
       <div class="spacer"></div>
-      <button onclick="clearLogs()">清屏</button>
+      <button onclick="clearLogs()" data-i18n="clear">清屏</button>
     </div>
-    <div id="logHint" class="hint hint-green">
-      PAC 模式：仅显示经过 Xray 的域名（国内直连站不经过 Xray 故不显示）；若国内站误走代理，点「直连」秒生效。
-    </div>
+    <div id="logHint" class="hint hint-green"></div>
     <div id="logList" class="list"></div>
   </div>
 
   <div class="panel panel-fixed">
     <div class="panel-head">
-      <span>自定义分流规则</span>
+      <span data-i18n="rulesTitle">自定义分流规则</span>
       <div class="spacer"></div>
-      <span id="cnCount" class="meta">大陆白名单: -</span>
+      <span id="cnCount" class="meta">-</span>
     </div>
-    <div class="hint">
-      PAC 匹配优先级：<strong>局域网直连</strong> &gt; <strong>强制代理</strong> &gt; <strong>强制直连</strong> &gt; <strong>geosite 大陆白名单（布隆过滤器，0.01% 误判）</strong> &gt; <strong>默认走代理</strong>。外网若偶发被误判直连，手动加「强制代理」即可永久覆盖。
-    </div>
+    <div class="hint" data-i18n-html="rulesPriority"></div>
     <div class="list">
       <div class="rule-section">
-        <div class="rule-title">强制代理 (force_proxy)</div>
+        <div class="rule-title" data-i18n="forceProxyTitle">强制代理 (force_proxy)</div>
         <div id="proxyRules" class="chip-wrap"></div>
       </div>
       <div class="rule-section">
-        <div class="rule-title">强制直连 (force_direct)</div>
+        <div class="rule-title" data-i18n="forceDirectTitle">强制直连 (force_direct)</div>
         <div id="directRules" class="chip-wrap"></div>
       </div>
     </div>
@@ -198,35 +197,257 @@
 
 <div class="panel">
   <div class="panel-head">
-    <span>物理网卡 UDP 防火墙规则（防 WebRTC / QUIC 泄露）</span>
-    <span id="adminBadge" class="tag">检测权限中...</span>
+    <span data-i18n="fwTitle">物理网卡 UDP 防火墙规则（防 WebRTC / QUIC 泄露）</span>
+    <span id="adminBadge" class="tag" data-i18n="adminChecking">检测权限中...</span>
     <div class="spacer"></div>
-    <button onclick="loadProcesses()">刷新运行中进程</button>
-    <button onclick="loadFirewall()">刷新规则</button>
+    <button onclick="loadProcesses()" data-i18n="refreshProc">刷新运行中进程</button>
+    <button onclick="loadFirewall()" data-i18n="refreshRules">刷新规则</button>
   </div>
 
-  <div class="hint hint-amber">
-    支持任意程序（Chrome、Edge、Gemini 桌面端、Telegram 等）。规则仅拦截所选<strong>物理网卡</strong>的出站 UDP，<strong>不影响 TUN 虚拟网卡</strong>；所有规则均带 <code>V2Helper_NoPhysUDP_</code> 前缀，可随时一键停用或删除，不污染系统原有规则。
-  </div>
+  <div class="hint hint-amber" data-i18n-html="fwHint"></div>
 
-  <div id="physNicBox" class="nic-checks meta">物理网卡加载中...</div>
+  <div id="physNicBox" class="nic-checks meta" data-i18n="loadingNics">物理网卡加载中...</div>
 
   <div class="bar" style="margin-bottom:10px;">
     <select id="procSelect" style="max-width:260px;" onchange="onSelectProc()">
-      <option value="">-- 从运行中进程选择 --</option>
+      <option value="">--</option>
     </select>
-    <input id="progPathInput" type="text" placeholder="或直接粘贴任意程序完整路径（如 C:\...\app.exe）" />
-    <button id="addFwBtn" class="btn-danger" onclick="addFirewallRule()">+ 拦截物理网卡 UDP</button>
+    <input id="progPathInput" type="text" data-i18n-placeholder="progPlaceholder" placeholder="或直接粘贴任意程序完整路径（如 C:\...\app.exe）" />
+    <button id="addFwBtn" class="btn-danger" onclick="addFirewallRule()" data-i18n="addFwBtn">+ 拦截物理网卡 UDP</button>
   </div>
 
   <div id="fwList" class="list"></div>
 </div>
 
 <script>
+const I18N = {
+  zh: {
+    htmlLang: "zh-CN",
+    title: "v2helper 控制台",
+    connecting: "连接中...",
+    modePAC: "PAC 分流中",
+    modeTUN: "TUN 已接管 (自动退让)",
+    modePAUSED: "已暂停 (系统直连)",
+    connectedNics: "已连网卡",
+    none: "无",
+    logLabel: "日志",
+    noLog: "(未检测到日志)",
+    pausePac: "暂停 PAC",
+    resumeAuto: "恢复自动",
+    safeExit: "安全退出",
+    cfgSummary: "v2rayN 目录设置（自动推导 guiLogs 与 geosite.dat）",
+    cfgPlaceholder: "粘贴 v2rayN 根目录（如 D:\\v2rayN），或点击右侧自动检测运行中的 v2rayN.exe",
+    autoDetect: "自动检测",
+    saveReload: "保存并热重载",
+    reloading: "重载中...",
+    cfgLoading: "正在读取路径状态...",
+    logDirLabel: "日志目录",
+    found: "✓ 已找到",
+    missing: "✗ 未找到",
+    notSet: "(未配置)",
+    detectNotFound: "未检测到正在运行的 v2rayN.exe，请先启动 v2rayN 或手动粘贴目录路径。",
+    cfgEmptyAlert: "请输入 v2rayN 根目录路径",
+    saveFail: "保存失败",
+    guideSummary: "使用说明与 v2rayN 前置检查（点击展开）",
+    guide1: "<strong>v2rayN 系统代理设置</strong>：请保持为 <code>不改变系统代理</code>，将系统 PAC 控制权完全交给本工具，避免切节点时覆盖注册表。",
+    guide2: "<strong>模式自动联动</strong>：日常关闭 TUN 时由本工具提供本地 PAC 分流；开启 v2rayN 的 TUN 模式时，本工具会自动清空系统 PAC 退让，避免双重代理。",
+    guide3: "<strong>浏览器扩展</strong>：ZeroOmega 等代理扩展建议禁用或切为「系统代理」；配置好下方物理网卡 UDP 防火墙后，也可停用 WebRTC 限制扩展。",
+    guide4: "<strong>TUN 实时域名调试</strong>：需在 v2rayN 中将 Core 日志等级设为 <code>info</code>，并在 TUN 设置中开启「流量探测 (Sniffing)」，即可自动从 <code>Verror_*.txt</code> 读取嗅探域名。",
+    guide5: "<strong>安全退出</strong>：关闭工具时请点击右上角「安全退出」，会自动清理 Windows 系统 PAC 注册表残留。",
+    manualPlaceholder: "粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名...",
+    btnForceProxy: "+ 强制代理",
+    btnForceDirect: "+ 强制直连",
+    streamTitle: "实时 Xray 域名流",
+    filterPlaceholder: "过滤域名...",
+    rootDomain: "一键加根域名",
+    domainOnly: "仅看域名",
+    clear: "清屏",
+    hintPAC: "PAC 模式：仅显示经过 Xray 的域名（国内直连站不经过 Xray 故不显示）；若国内站误走代理，点「直连」秒生效。",
+    hintTUN: "TUN 模式：正在读取 Verror 嗅探路由日志（同时显示国内外域名，方便给 v2rayN 调路由）；点「直连/代理」会同步存入 PAC 规则供关 TUN 后使用。",
+    hintPAUSED: "已暂停：系统 PAC 已清空（全直连），点击右上角「恢复自动」重新接管。",
+    rulesTitle: "自定义分流规则",
+    cnCountPrefix: "大陆白名单: ",
+    cnCountSuffix: " 条",
+    rulesPriority: "PAC 匹配优先级：<strong>局域网直连</strong> &gt; <strong>强制代理</strong> &gt; <strong>强制直连</strong> &gt; <strong>geosite 大陆白名单（布隆过滤器，0.01% 误判）</strong> &gt; <strong>默认走代理</strong>。外网若偶发被误判直连，手动加「强制代理」即可永久覆盖。",
+    forceProxyTitle: "强制代理 (force_proxy)",
+    forceDirectTitle: "强制直连 (force_direct)",
+    empty: "暂无",
+    btnDirect: "直连",
+    btnProxy: "代理",
+    fwTitle: "物理网卡 UDP 防火墙规则（防 WebRTC / QUIC 泄露）",
+    adminChecking: "检测权限中...",
+    adminYes: "管理员权限（免 UAC）",
+    adminNo: "普通权限（修改时弹 UAC）",
+    refreshProc: "刷新运行中进程",
+    refreshRules: "刷新规则",
+    fwHint: "支持任意程序（Chrome、Edge、桌面客户端等）。规则仅拦截所选<strong>物理网卡</strong>的出站 UDP，<strong>不影响 TUN 虚拟网卡</strong>；所有规则均带 <code>V2Helper_NoPhysUDP_</code> 前缀，可随时一键停用或删除，不污染系统原有规则。",
+    loadingNics: "物理网卡加载中...",
+    noPhysNics: "未检测到已连接的物理网卡",
+    targetNics: "作用物理网卡：",
+    procDefault: "-- 从运行中进程选择",
+    procLoading: "加载进程中...",
+    procFailed: "加载失败",
+    progPlaceholder: "或直接粘贴任意程序完整路径（如 C:\\...\\app.exe）",
+    addFwBtn: "+ 拦截物理网卡 UDP",
+    processing: "处理中...",
+    fwEmpty: "暂无防漏规则。选择任意程序并点击「+ 拦截物理网卡 UDP」即可添加。",
+    fwBlocking: "拦截中",
+    fwDisabled: "已停用",
+    fwDisable: "停用",
+    fwEnable: "启用",
+    fwDelete: "删除",
+    fwNeedProg: "请先选择进程或粘贴 .exe 完整路径",
+    fwNeedNic: "请至少勾选一个物理网卡",
+    fwAddFail: "添加失败",
+    shutdownMsg: "v2helper 已安全退出并清理系统 PAC。"
+  },
+  en: {
+    htmlLang: "en",
+    title: "v2helper Console",
+    connecting: "Connecting...",
+    modePAC: "PAC Active",
+    modeTUN: "TUN Active (PAC Paused)",
+    modePAUSED: "Paused (System Direct)",
+    connectedNics: "Interfaces",
+    none: "None",
+    logLabel: "Log",
+    noLog: "(No log found)",
+    pausePac: "Pause PAC",
+    resumeAuto: "Resume Auto",
+    safeExit: "Safe Exit",
+    cfgSummary: "v2rayN Directory (auto-resolves guiLogs & geosite.dat)",
+    cfgPlaceholder: "Paste v2rayN root folder (e.g. D:\\v2rayN), or click Auto Detect for running v2rayN.exe",
+    autoDetect: "Auto Detect",
+    saveReload: "Save & Reload",
+    reloading: "Reloading...",
+    cfgLoading: "Checking paths...",
+    logDirLabel: "Log dir",
+    found: "✓ Found",
+    missing: "✗ Missing",
+    notSet: "(Not set)",
+    detectNotFound: "Running v2rayN.exe not found. Please start v2rayN first or paste the folder path manually.",
+    cfgEmptyAlert: "Please enter the v2rayN root directory path.",
+    saveFail: "Failed to save",
+    guideSummary: "Usage Guide & v2rayN Checklist (Click to expand)",
+    guide1: "<strong>v2rayN System Proxy</strong>: Keep it set to <code>Do not change system proxy</code> so v2helper owns the system PAC registry without conflicts.",
+    guide2: "<strong>Auto Mode Switching</strong>: Uses local PAC when TUN is off; automatically clears system PAC when v2rayN TUN is turned on to avoid double proxying.",
+    guide3: "<strong>Browser Extensions</strong>: Disable or switch proxy extensions like ZeroOmega to System Proxy. Once physical UDP firewall rules are active, WebRTC limiter extensions can also be turned off.",
+    guide4: "<strong>TUN Live Domain Debugging</strong>: Set Core log level to <code>info</code> and enable Traffic Sniffing in v2rayN TUN settings to read sniffed domains from <code>Verror_*.txt</code>.",
+    guide5: "<strong>Safe Exit</strong>: Always exit via the tray menu or \"Safe Exit\" button so Windows <code>AutoConfigURL</code> registry entries are cleaned up automatically.",
+    manualPlaceholder: "Paste any URL or domain (e.g. https://sub.example.com/path)...",
+    btnForceProxy: "+ Force Proxy",
+    btnForceDirect: "+ Force Direct",
+    streamTitle: "Live Xray Domain Stream",
+    filterPlaceholder: "Filter domains...",
+    rootDomain: "Root domain",
+    domainOnly: "Domains only",
+    clear: "Clear",
+    hintPAC: "PAC mode: Only traffic routed through Xray appears here (bypassed CN sites skip Xray). Click \"Direct\" to bypass misrouted domains immediately.",
+    hintTUN: "TUN mode: Reading sniffed routing logs from Verror (shows both direct & proxy domains for v2rayN debugging). Rule clicks are also saved for PAC mode.",
+    hintPAUSED: "Paused: System PAC is cleared (direct). Click \"Resume Auto\" in the top right to re-enable.",
+    rulesTitle: "Custom Routing Rules",
+    cnCountPrefix: "CN Bypass: ",
+    cnCountSuffix: "",
+    rulesPriority: "PAC priority: <strong>LAN Direct</strong> &gt; <strong>Force Proxy</strong> &gt; <strong>Force Direct</strong> &gt; <strong>geosite CN list (Bloom filter, 0.01% FP)</strong> &gt; <strong>Default Proxy</strong>. Add false-positive sites to Force Proxy to override permanently.",
+    forceProxyTitle: "Force Proxy (force_proxy)",
+    forceDirectTitle: "Force Direct (force_direct)",
+    empty: "None",
+    btnDirect: "Direct",
+    btnProxy: "Proxy",
+    fwTitle: "Physical NIC UDP Firewall Rules (WebRTC / QUIC Leak Block)",
+    adminChecking: "Checking privileges...",
+    adminYes: "Admin (No UAC)",
+    adminNo: "Standard (UAC Prompt)",
+    refreshProc: "Refresh Processes",
+    refreshRules: "Refresh Rules",
+    fwHint: "Works with any app (Chrome, Edge, desktop clients, etc.). Blocks outbound UDP only on selected <strong>physical NICs</strong> without affecting <strong>TUN virtual adapters</strong>. Rules use the <code>V2Helper_NoPhysUDP_</code> prefix for clean toggle or removal.",
+    loadingNics: "Loading physical NICs...",
+    noPhysNics: "No connected physical NICs detected",
+    targetNics: "Target physical NICs:",
+    procDefault: "-- Select running process",
+    procLoading: "Loading processes...",
+    procFailed: "Failed to load",
+    progPlaceholder: "Or paste any executable path (e.g. C:\\...\\app.exe)",
+    addFwBtn: "+ Block Physical UDP",
+    processing: "Applying...",
+    fwEmpty: "No firewall rules yet. Pick any program and click \"+ Block Physical UDP\" to add one.",
+    fwBlocking: "Blocking",
+    fwDisabled: "Disabled",
+    fwDisable: "Disable",
+    fwEnable: "Enable",
+    fwDelete: "Delete",
+    fwNeedProg: "Please select a process or paste an .exe path first.",
+    fwNeedNic: "Please check at least one physical NIC.",
+    fwAddFail: "Failed to add rule",
+    shutdownMsg: "v2helper exited safely and cleared system PAC settings."
+  }
+};
+
+let lang = (() => {
+  const saved = localStorage.getItem("v2helper_lang");
+  if (saved === "zh" || saved === "en") return saved;
+  return (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
+})();
+
 let statusData = {};
+let cfgData = null;
+let rulesData = { force_proxy: [], force_direct: [], china_count: 0 };
+let fwData = null;
+let procState = "loading";
+let procList = [];
+let knownNics = new Set();
+let selectedNics = new Set();
 let hostMap = new Map();
+let isSavingCfg = false;
+let isAddingFw = false;
 
 const MULTI_TLD = new Set(["com.cn","net.cn","org.cn","gov.cn","co.jp","co.uk","com.hk","com.tw"]);
+
+function t(key) {
+  return (I18N[lang] && I18N[lang][key] !== undefined) ? I18N[lang][key] : key;
+}
+
+function escHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function applyI18n() {
+  document.documentElement.lang = t("htmlLang");
+  document.title = t("title");
+  document.getElementById("langBtn").innerHTML =
+    lang === "zh" ? `<span class="active">中</span> / EN` : `中 / <span class="active">EN</span>`;
+
+  document.querySelectorAll("[data-i18n]").forEach(el => {
+    el.textContent = t(el.dataset.i18n);
+  });
+  document.querySelectorAll("[data-i18n-html]").forEach(el => {
+    el.innerHTML = t(el.dataset.i18nHtml);
+  });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach(el => {
+    el.placeholder = t(el.dataset.i18nPlaceholder);
+  });
+
+  if (isSavingCfg) document.getElementById("saveCfgBtn").textContent = t("reloading");
+  if (isAddingFw) document.getElementById("addFwBtn").textContent = t("processing");
+
+  renderConfig();
+  renderStatus();
+  renderRules();
+  renderLogs();
+  renderProcesses();
+  renderFirewall();
+}
+
+function toggleLang() {
+  lang = lang === "zh" ? "en" : "zh";
+  localStorage.setItem("v2helper_lang", lang);
+  applyI18n();
+}
 
 function toTargetDomain(host) {
   const useRoot = document.getElementById("rootMode").checked;
@@ -238,16 +459,26 @@ function toTargetDomain(host) {
   return last2;
 }
 
+function renderConfig() {
+  const el = document.getElementById("cfgStatus");
+  if (!cfgData) {
+    el.textContent = t("cfgLoading");
+    return;
+  }
+  const okLog = cfgData.log_dir_exists ? t("found") : t("missing");
+  const okGeo = cfgData.geosite_exists ? t("found") : t("missing");
+  el.innerHTML =
+    `${escHtml(t("logDirLabel"))}: <code>${escHtml(cfgData.log_dir || t("notSet"))}</code> (${escHtml(okLog)})` +
+    ` &nbsp;|&nbsp; geosite.dat: <code>${escHtml(cfgData.geosite_path || t("notSet"))}</code> (${escHtml(okGeo)})`;
+}
+
 async function fetchConfig() {
   try {
     const r = await fetch("/api/config");
-    const c = await r.json();
-    document.getElementById("v2DirInput").value = c.v2rayn_dir || "";
-    const okLog = c.log_dir_exists ? "✓ 已找到" : "✗ 未找到";
-    const okGeo = c.geosite_exists ? "✓ 已找到" : "✗ 未找到";
-    document.getElementById("cfgStatus").innerHTML =
-      `日志目录: <code>${c.log_dir || "(未配置)"}</code> (${okLog}) &nbsp;|&nbsp; geosite.dat: <code>${c.geosite_path || "(未配置)"}</code> (${okGeo})`;
-    if (!c.log_dir_exists || !c.geosite_exists) {
+    cfgData = await r.json();
+    document.getElementById("v2DirInput").value = cfgData.v2rayn_dir || "";
+    renderConfig();
+    if (!cfgData.log_dir_exists || !cfgData.geosite_exists) {
       document.getElementById("cfgPanel").open = true;
     }
   } catch (e) {}
@@ -261,17 +492,18 @@ async function detectV2Dir() {
       document.getElementById("v2DirInput").value = d.dir;
       await saveV2Dir();
     } else {
-      alert("未检测到正在运行的 v2rayN.exe，请先启动 v2rayN 或手动粘贴目录路径。");
+      alert(t("detectNotFound"));
     }
   } catch (e) {}
 }
 
 async function saveV2Dir() {
   const dir = document.getElementById("v2DirInput").value.trim();
-  if (!dir) return alert("请输入 v2rayN 根目录路径");
+  if (!dir) return alert(t("cfgEmptyAlert"));
   const btn = document.getElementById("saveCfgBtn");
+  isSavingCfg = true;
   btn.disabled = true;
-  btn.textContent = "重载中...";
+  btn.textContent = t("reloading");
   try {
     const r = await fetch("/api/config", {
       method: "POST",
@@ -279,11 +511,53 @@ async function saveV2Dir() {
       body: JSON.stringify({ v2rayn_dir: dir })
     });
     const d = await r.json();
-    if (!d.ok) alert(d.message || "保存失败");
+    if (!d.ok) alert(d.message || t("saveFail"));
     await Promise.all([fetchConfig(), fetchRules(), fetchStatus()]);
   } finally {
+    isSavingCfg = false;
     btn.disabled = false;
-    btn.textContent = "保存并热重载";
+    btn.textContent = t("saveReload");
+  }
+}
+
+function renderStatus() {
+  const badge = document.getElementById("modeBadge");
+  const mode = statusData.mode;
+  const logHint = document.getElementById("logHint");
+
+  if (!mode) {
+    badge.textContent = t("connecting");
+    badge.className = "badge badge-PAC";
+    logHint.className = "hint hint-green";
+    logHint.textContent = t("hintPAC");
+    return;
+  }
+
+  const modeMap = { PAC: t("modePAC"), TUN: t("modeTUN"), PAUSED: t("modePAUSED") };
+  badge.textContent = modeMap[mode] || mode;
+  badge.className = "badge badge-" + mode;
+
+  document.getElementById("pacInfo").textContent =
+    `PAC v${statusData.pac_version} (${statusData.pac_size_kb ?? "-"} KB / 1024 KB) | ${statusData.pac_url}`;
+  document.getElementById("nicInfo").textContent =
+    `${t("connectedNics")}: ${(statusData.connected_interfaces || []).join(", ") || t("none")}` +
+    (statusData.tun_interfaces?.length ? ` [TUN: ${statusData.tun_interfaces.join(", ")}]` : "");
+
+  const rawLogFile = statusData.log_file;
+  const displayLog = (!rawLogFile || rawLogFile === "(未检测到日志)") ? t("noLog") : rawLogFile;
+  document.getElementById("logFile").textContent = `${t("logLabel")}: ${displayLog}`;
+  document.getElementById("togglePauseBtn").textContent =
+    statusData.manual_paused ? t("resumeAuto") : t("pausePac");
+
+  if (mode === "TUN") {
+    logHint.className = "hint hint-blue";
+    logHint.textContent = t("hintTUN");
+  } else if (mode === "PAUSED") {
+    logHint.className = "hint hint-amber";
+    logHint.textContent = t("hintPAUSED");
+  } else {
+    logHint.className = "hint hint-green";
+    logHint.textContent = t("hintPAC");
   }
 }
 
@@ -291,50 +565,33 @@ async function fetchStatus() {
   try {
     const r = await fetch("/api/status");
     statusData = await r.json();
-    const badge = document.getElementById("modeBadge");
-    const map = { PAC: "PAC 分流中", TUN: "TUN 已接管 (自动退让)", PAUSED: "已暂停 (系统直连)" };
-    badge.textContent = map[statusData.mode] || statusData.mode;
-    badge.className = "badge badge-" + statusData.mode;
-
-    document.getElementById("pacInfo").textContent =
-      `PAC v${statusData.pac_version} (${statusData.pac_size_kb ?? "-"} KB / 1024 KB) | ${statusData.pac_url}`;
-    document.getElementById("nicInfo").textContent =
-      `已连网卡: ${(statusData.connected_interfaces || []).join(", ") || "无"}` +
-      (statusData.tun_interfaces?.length ? ` [TUN: ${statusData.tun_interfaces.join(", ")}]` : "");
-    document.getElementById("logFile").textContent = `日志: ${statusData.log_file}`;
-    document.getElementById("togglePauseBtn").textContent =
-      statusData.manual_paused ? "恢复自动" : "暂停 PAC";
-
-    const logHint = document.getElementById("logHint");
-    if (statusData.mode === "TUN") {
-      logHint.className = "hint hint-blue";
-      logHint.textContent = "TUN 模式：正在读取 Verror 嗅探路由日志（同时显示国内外域名，方便给 v2rayN 调路由）；点「直连/代理」会同步存入 PAC 规则供关 TUN 后使用。";
-    } else if (statusData.mode === "PAUSED") {
-      logHint.className = "hint hint-amber";
-      logHint.textContent = "已暂停：系统 PAC 已清空（全直连），点击右上角「恢复自动」重新接管。";
-    } else {
-      logHint.className = "hint hint-green";
-      logHint.textContent = "PAC 模式：仅显示经过 Xray 的域名（国内直连站不经过 Xray 故不显示）；若国内站误走代理，点「直连」秒生效。";
-    }
+    renderStatus();
   } catch (e) {}
 }
 
+function renderRules() {
+  document.getElementById("cnCount").textContent =
+    `${t("cnCountPrefix")}${rulesData.china_count}${t("cnCountSuffix")}`;
+  renderRuleChips("proxyRules", "force_proxy", rulesData.force_proxy || []);
+  renderRuleChips("directRules", "force_direct", rulesData.force_direct || []);
+}
+
 async function fetchRules() {
-  const r = await fetch("/api/rules");
-  const d = await r.json();
-  document.getElementById("cnCount").textContent = `大陆白名单: ${d.china_count} 条`;
-  renderRuleChips("proxyRules", "force_proxy", d.force_proxy);
-  renderRuleChips("directRules", "force_direct", d.force_direct);
+  try {
+    const r = await fetch("/api/rules");
+    rulesData = await r.json();
+    renderRules();
+  } catch (e) {}
 }
 
 function renderRuleChips(elId, listName, items) {
   const el = document.getElementById(elId);
   if (!items.length) {
-    el.innerHTML = `<span class="meta">暂无</span>`;
+    el.innerHTML = `<span class="meta">${escHtml(t("empty"))}</span>`;
     return;
   }
   el.innerHTML = items.map(dom =>
-    `<span class="chip">${dom}<span class="del" onclick="delRule('${listName}','${dom}')">×</span></span>`
+    `<span class="chip">${escHtml(dom)}<span class="del" data-list="${escHtml(listName)}" data-domain="${escHtml(dom)}">×</span></span>`
   ).join("");
 }
 
@@ -375,7 +632,7 @@ async function togglePause() {
 
 async function shutdownApp() {
   await fetch("/api/shutdown", { method: "POST", body: "{}" });
-  document.body.innerHTML = "<h3 style='padding:24px'>v2helper 已安全退出并清理系统 PAC。</h3>";
+  document.body.innerHTML = `<h3 style='padding:24px'>${escHtml(t("shutdownMsg"))}</h3>`;
 }
 
 function clearLogs() {
@@ -398,32 +655,48 @@ function renderLogs() {
     const target = toTargetDomain(item.host);
     return `
       <div class="row">
-        <span class="meta">${item.time}</span>
-        <span class="tag">${item.proto}</span>
-        <span class="tag ${outCls}">${item.outbound || "?"}</span>
-        <span class="host" title="${item.host}:${item.port}">${item.host}</span>
-        <button class="btn-direct" onclick="addRule('force_direct','${target}')">直连</button>
-        <button class="btn-proxy" onclick="addRule('force_proxy','${target}')">代理</button>
+        <span class="meta">${escHtml(item.time)}</span>
+        <span class="tag">${escHtml(item.proto)}</span>
+        <span class="tag ${outCls}">${escHtml(item.outbound || "?")}</span>
+        <span class="host" title="${escHtml(item.host + ":" + item.port)}">${escHtml(item.host)}</span>
+        <button class="btn-direct" data-action="rule" data-list="force_direct" data-domain="${escHtml(target)}">${escHtml(t("btnDirect"))}</button>
+        <button class="btn-proxy" data-action="rule" data-list="force_proxy" data-domain="${escHtml(target)}">${escHtml(t("btnProxy"))}</button>
       </div>
     `;
   }).join("");
 }
 
-async function loadProcesses() {
+function renderProcesses() {
   const sel = document.getElementById("procSelect");
-  sel.innerHTML = `<option value="">加载进程中...</option>`;
+  const prev = sel.value;
+  if (procState === "loading") {
+    sel.innerHTML = `<option value="">${escHtml(t("procLoading"))}</option>`;
+    return;
+  }
+  if (procState === "error") {
+    sel.innerHTML = `<option value="">${escHtml(t("procFailed"))}</option>`;
+    return;
+  }
+  const opts = [`<option value="">${escHtml(t("procDefault"))} (${procList.length}) --</option>`];
+  for (const p of procList) {
+    opts.push(`<option value="${escHtml(p.path)}">${escHtml(p.name)}.exe</option>`);
+  }
+  sel.innerHTML = opts.join("");
+  if (prev) sel.value = prev;
+}
+
+async function loadProcesses() {
+  procState = "loading";
+  renderProcesses();
   try {
     const r = await fetch("/api/processes");
     const d = await r.json();
-    const opts = [`<option value="">-- 从运行中进程选择 (${d.processes.length}) --</option>`];
-    for (const p of d.processes) {
-      const safePath = p.path.replace(/"/g, "&quot;");
-      opts.push(`<option value="${safePath}">${p.name}.exe</option>`);
-    }
-    sel.innerHTML = opts.join("");
+    procList = d.processes || [];
+    procState = "ok";
   } catch (e) {
-    sel.innerHTML = `<option value="">加载失败</option>`;
+    procState = "error";
   }
+  renderProcesses();
 }
 
 function onSelectProc() {
@@ -431,62 +704,75 @@ function onSelectProc() {
   if (val) document.getElementById("progPathInput").value = val;
 }
 
+function renderFirewall() {
+  if (!fwData) return;
+
+  const adminBadge = document.getElementById("adminBadge");
+  adminBadge.textContent = fwData.is_admin ? t("adminYes") : t("adminNo");
+  adminBadge.className = fwData.is_admin ? "tag tag-direct" : "tag tag-warn";
+
+  const nicBox = document.getElementById("physNicBox");
+  const phys = fwData.physical_interfaces || [];
+  if (!phys.length) {
+    nicBox.innerHTML = `<span class="meta">${escHtml(t("noPhysNics"))}</span>`;
+  } else {
+    for (const nic of phys) {
+      if (!knownNics.has(nic)) {
+        knownNics.add(nic);
+        selectedNics.add(nic);
+      }
+    }
+    nicBox.innerHTML = `<span>${escHtml(t("targetNics"))}</span>` + phys.map(nic =>
+      `<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--text);">
+        <input type="checkbox" class="phys-nic-cb" value="${escHtml(nic)}" ${selectedNics.has(nic) ? "checked" : ""} /> ${escHtml(nic)}
+      </label>`
+    ).join("");
+  }
+
+  const fwList = document.getElementById("fwList");
+  const rules = fwData.rules || [];
+  if (!rules.length) {
+    fwList.innerHTML = `<div class="meta" style="padding:8px 4px;">${escHtml(t("fwEmpty"))}</div>`;
+    return;
+  }
+
+  fwList.innerHTML = rules.map(rule => {
+    const statusTag = rule.enabled
+      ? `<span class="tag tag-block">${escHtml(t("fwBlocking"))}</span>`
+      : `<span class="tag">${escHtml(t("fwDisabled"))}</span>`;
+    const ifText = (rule.interfaces || []).join(", ") || "Any";
+    return `
+      <div class="row">
+        ${statusTag}
+        <span class="tag">${escHtml(ifText)}</span>
+        <span class="host" title="${escHtml(rule.name)}">${escHtml(rule.program || rule.name)}</span>
+        <button class="${rule.enabled ? "btn-warn" : "btn-direct"}" data-action="toggle-fw" data-name="${escHtml(rule.name)}" data-enabled="${rule.enabled ? "0" : "1"}">
+          ${escHtml(rule.enabled ? t("fwDisable") : t("fwEnable"))}
+        </button>
+        <button class="btn-danger" data-action="del-fw" data-name="${escHtml(rule.name)}">${escHtml(t("fwDelete"))}</button>
+      </div>
+    `;
+  }).join("");
+}
+
 async function loadFirewall() {
   try {
     const r = await fetch("/api/firewall");
-    const d = await r.json();
-
-    const adminBadge = document.getElementById("adminBadge");
-    adminBadge.textContent = d.is_admin ? "管理员权限（免 UAC）" : "普通权限（修改时弹 UAC）";
-    adminBadge.className = d.is_admin ? "tag tag-direct" : "tag tag-warn";
-
-    const nicBox = document.getElementById("physNicBox");
-    if (!d.physical_interfaces.length) {
-      nicBox.innerHTML = `<span class="meta">未检测到已连接的物理网卡</span>`;
-    } else {
-      nicBox.innerHTML = `<span>作用物理网卡：</span>` + d.physical_interfaces.map(nic =>
-        `<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--text);">
-          <input type="checkbox" class="phys-nic-cb" value="${nic}" checked /> ${nic}
-        </label>`
-      ).join("");
-    }
-
-    const fwList = document.getElementById("fwList");
-    if (!d.rules.length) {
-      fwList.innerHTML = `<div class="meta" style="padding:8px 4px;">暂无防漏规则。选择任意程序并点击「+ 拦截物理网卡 UDP」即可添加。</div>`;
-      return;
-    }
-
-    fwList.innerHTML = d.rules.map(rule => {
-      const statusTag = rule.enabled
-        ? `<span class="tag tag-block">拦截中</span>`
-        : `<span class="tag">已停用</span>`;
-      const ifText = (rule.interfaces || []).join(", ") || "Any";
-      const safeName = rule.name.replace(/'/g, "\\'");
-      return `
-        <div class="row">
-          ${statusTag}
-          <span class="tag">${ifText}</span>
-          <span class="host" title="${rule.name}">${rule.program || rule.name}</span>
-          <button class="${rule.enabled ? 'btn-warn' : 'btn-direct'}" onclick="toggleFwRule('${safeName}', ${!rule.enabled})">
-            ${rule.enabled ? "停用" : "启用"}
-          </button>
-          <button class="btn-danger" onclick="delFwRule('${safeName}')">删除</button>
-        </div>
-      `;
-    }).join("");
+    fwData = await r.json();
+    renderFirewall();
   } catch (e) {}
 }
 
 async function addFirewallRule() {
   const prog = document.getElementById("progPathInput").value.trim();
   const nics = Array.from(document.querySelectorAll(".phys-nic-cb:checked")).map(cb => cb.value);
-  if (!prog) return alert("请先选择进程或粘贴 .exe 完整路径");
-  if (!nics.length) return alert("请至少勾选一个物理网卡");
+  if (!prog) return alert(t("fwNeedProg"));
+  if (!nics.length) return alert(t("fwNeedNic"));
 
   const btn = document.getElementById("addFwBtn");
+  isAddingFw = true;
   btn.disabled = true;
-  btn.textContent = "处理中...";
+  btn.textContent = t("processing");
   try {
     const r = await fetch("/api/firewall", {
       method: "POST",
@@ -494,12 +780,13 @@ async function addFirewallRule() {
       body: JSON.stringify({ program: prog, interfaces: nics })
     });
     const d = await r.json();
-    if (!d.ok) alert(d.message || "添加失败");
+    if (!d.ok) alert(d.message || t("fwAddFail"));
     else document.getElementById("progPathInput").value = "";
     await loadFirewall();
   } finally {
+    isAddingFw = false;
     btn.disabled = false;
-    btn.textContent = "+ 拦截物理网卡 UDP";
+    btn.textContent = t("addFwBtn");
   }
 }
 
@@ -521,6 +808,35 @@ async function delFwRule(name) {
   await loadFirewall();
 }
 
+// 事件委托，安全处理任意域名与 Windows 路径
+document.getElementById("logList").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-action='rule']");
+  if (btn) addRule(btn.dataset.list, btn.dataset.domain);
+});
+
+["proxyRules", "directRules"].forEach(id => {
+  document.getElementById(id).addEventListener("click", (e) => {
+    const del = e.target.closest(".del[data-list]");
+    if (del) delRule(del.dataset.list, del.dataset.domain);
+  });
+});
+
+document.getElementById("physNicBox").addEventListener("change", (e) => {
+  if (!e.target.classList.contains("phys-nic-cb")) return;
+  if (e.target.checked) selectedNics.add(e.target.value);
+  else selectedNics.delete(e.target.value);
+});
+
+document.getElementById("fwList").addEventListener("click", (e) => {
+  const toggleBtn = e.target.closest("button[data-action='toggle-fw']");
+  if (toggleBtn) {
+    toggleFwRule(toggleBtn.dataset.name, toggleBtn.dataset.enabled === "1");
+    return;
+  }
+  const delBtn = e.target.closest("button[data-action='del-fw']");
+  if (delBtn) delFwRule(delBtn.dataset.name);
+});
+
 function connectSSE() {
   const es = new EventSource("/api/logs/stream");
   es.onmessage = (e) => {
@@ -539,6 +855,7 @@ function connectSSE() {
   };
 }
 
+applyI18n();
 fetchConfig();
 fetchStatus();
 fetchRules();
