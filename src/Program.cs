@@ -80,6 +80,7 @@ public class HelperState
     private int _configVersion;
 
     private readonly object _lock = new();
+    private readonly SemaphoreSlim _syncGate = new(1, 1);
     public int PacVersion { get; private set; } = 1;
     public string PacScript { get; private set; } = "";
     public double PacSizeKb { get; private set; }
@@ -89,6 +90,12 @@ public class HelperState
     public List<string> ConnectedInterfaces { get; private set; } = [];
     public string CurrentMode { get; private set; } = "INIT";
     public string CurrentLogFile { get; private set; } = "";
+
+    private HashSet<string> _lastPhysicalInterfaces = new(StringComparer.OrdinalIgnoreCase);
+    private bool _physicalBaselineInitialized;
+    private string _lastSyncSig = "";
+    private long _lastSyncTick;
+    private readonly List<string> _pendingFwNotices = [];
 
     private readonly Queue<LogEntry> _logs = new();
     private readonly ConcurrentDictionary<Guid, Channel<LogEntry>> _subscribers = new();
@@ -210,8 +217,18 @@ public class HelperState
     {
         lock (_lock)
         {
-            var tuns = new HashSet<string>(TunInterfaces);
+            var tuns = new HashSet<string>(TunInterfaces, StringComparer.OrdinalIgnoreCase);
             return ConnectedInterfaces.Where(i => !tuns.Contains(i)).ToList();
+        }
+    }
+
+    public List<string> ConsumeFwNotices()
+    {
+        lock (_lock)
+        {
+            var copy = _pendingFwNotices.ToList();
+            _pendingFwNotices.Clear();
+            return copy;
         }
     }
 
@@ -230,17 +247,70 @@ public class HelperState
 
     public void RefreshInterfacesAndSync(bool forceApply = false)
     {
-        var connected = SystemServices.GetConnectedInterfaces();
-        var kws = Cfg.TunKeywords.Select(k => k.ToLowerInvariant()).ToList();
-        var tuns = connected.Where(n => kws.Any(k => n.ToLowerInvariant().Contains(k))).ToList();
-
-        lock (_lock)
+        if (!_syncGate.Wait(0)) return;
+        try
         {
-            ConnectedInterfaces = connected;
-            TunInterfaces = tuns;
-            TunActive = tuns.Count > 0;
+            var connected = SystemServices.GetConnectedInterfaces();
+            var kws = Cfg.TunKeywords.Select(k => k.ToLowerInvariant()).ToList();
+            var tuns = connected.Where(n => kws.Any(k => n.ToLowerInvariant().Contains(k))).ToList();
+            var tunSet = new HashSet<string>(tuns, StringComparer.OrdinalIgnoreCase);
+            var physical = connected.Where(n => !tunSet.Contains(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+            List<string> newlyAddedNics = [];
+            bool shouldSync = false;
+
+            lock (_lock)
+            {
+                ConnectedInterfaces = connected;
+                TunInterfaces = tuns;
+                TunActive = tuns.Count > 0;
+
+                var physSet = new HashSet<string>(physical, StringComparer.OrdinalIgnoreCase);
+                if (!_physicalBaselineInitialized)
+                {
+                    _physicalBaselineInitialized = true;
+                }
+                else
+                {
+                    newlyAddedNics = physical.Where(n => !_lastPhysicalInterfaces.Contains(n)).ToList();
+                }
+                _lastPhysicalInterfaces = physSet;
+
+                if (newlyAddedNics.Count > 0)
+                {
+                    string sig = string.Join("|", newlyAddedNics.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                                 + "::"
+                                 + string.Join("|", physical.OrderBy(x => x, StringComparer.OrdinalIgnoreCase));
+                    long now = Environment.TickCount64;
+                    if (sig != _lastSyncSig || (now - _lastSyncTick) > 6000)
+                    {
+                        _lastSyncSig = sig;
+                        _lastSyncTick = now;
+                        shouldSync = true;
+                    }
+                }
+            }
+
+            if (shouldSync && newlyAddedNics.Count > 0)
+            {
+                var (addedRules, programs) = SystemServices.SyncNewInterfacesToExistingRules(newlyAddedNics, physical);
+                if (addedRules.Count > 0)
+                {
+                    string nicsText = string.Join(", ", newlyAddedNics);
+                    string progsText = string.Join(", ", programs.Distinct(StringComparer.OrdinalIgnoreCase));
+                    string msg = L10n.T(
+                        $"检测到新物理网卡 [{nicsText}]，已自动为 {progsText} 补建 UDP 防火墙规则",
+                        $"Detected new physical NIC(s) [{nicsText}]; auto-updated UDP firewall rules for {progsText}");
+                    lock (_lock) _pendingFwNotices.Add(msg);
+                }
+            }
+
+            SyncMode(forceApply);
         }
-        SyncMode(forceApply);
+        finally
+        {
+            _syncGate.Release();
+        }
     }
 
     public void SyncMode(bool forceApply = false)
@@ -537,9 +607,34 @@ public class MainForm : Form
 
 internal static class Program
 {
+    private static bool TryRelaunchAsAdmin()
+    {
+        if (SystemServices.IsAdmin()) return false;
+        try
+        {
+            string? exePath = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(exePath)) return false;
+            var psi = new ProcessStartInfo(exePath)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WorkingDirectory = AppContext.BaseDirectory
+            };
+            Process.Start(psi);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     [STAThread]
     private static void Main()
     {
+        if (TryRelaunchAsAdmin())
+            return;
+
         using var mutex = new Mutex(true, @"Global\v2helper_single_instance", out bool createdNew);
         if (!createdNew)
         {
@@ -590,7 +685,8 @@ internal static class Program
         {
             is_admin = SystemServices.IsAdmin(),
             physical_interfaces = state.PhysicalInterfaces(),
-            rules = SystemServices.ListFirewallRules()
+            rules = SystemServices.ListFirewallRules(),
+            notices = state.ConsumeFwNotices()
         }));
         app.MapGet("/api/processes", () => Results.Json(new { processes = SystemServices.ListRunningProcesses() }));
         app.MapGet("/api/logs/stream", async ctx =>

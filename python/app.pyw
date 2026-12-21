@@ -1,6 +1,7 @@
 import atexit
 import base64
 import ctypes
+import ctypes.wintypes as wt
 import glob
 import hashlib
 import json
@@ -234,6 +235,24 @@ def is_admin() -> bool:
         return False
 
 
+def relaunch_as_admin() -> bool:
+    if os.name != "nt" or is_admin():
+        return False
+    try:
+        exe = sys.executable
+        if exe.lower().endswith("python.exe"):
+            candidate = Path(exe).with_name("pythonw.exe")
+            if candidate.exists():
+                exe = str(candidate)
+        params = " ".join(f'"{a}"' for a in sys.argv)
+        ret = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", exe, params, str(ROOT_DIR), 1
+        )
+        return ret > 32
+    except Exception:
+        return False
+
+
 def _refresh_wininet():
     wininet = ctypes.windll.wininet
     wininet.InternetSetOptionW(0, 39, 0, 0)
@@ -259,7 +278,71 @@ def clear_system_pac():
         pass
 
 
+class _IP_ADAPTER_ADDRESSES_LH(ctypes.Structure):
+    pass
+
+
+_IP_ADAPTER_ADDRESSES_LH._fields_ = [
+    ("Length", wt.ULONG),
+    ("IfIndex", wt.DWORD),
+    ("Next", ctypes.POINTER(_IP_ADAPTER_ADDRESSES_LH)),
+    ("AdapterName", ctypes.c_char_p),
+    ("FirstUnicastAddress", ctypes.c_void_p),
+    ("FirstAnycastAddress", ctypes.c_void_p),
+    ("FirstMulticastAddress", ctypes.c_void_p),
+    ("FirstDnsServerAddress", ctypes.c_void_p),
+    ("DnsSuffix", wt.LPWSTR),
+    ("Description", wt.LPWSTR),
+    ("FriendlyName", wt.LPWSTR),
+    ("PhysicalAddress", wt.BYTE * 8),
+    ("PhysicalAddressLength", wt.DWORD),
+    ("Flags", wt.DWORD),
+    ("Mtu", wt.DWORD),
+    ("IfType", wt.DWORD),
+    ("OperStatus", ctypes.c_int),
+]
+
+
+def _get_interfaces_via_iphlpapi():
+    iphlpapi = ctypes.windll.iphlpapi
+    family = 0  # AF_UNSPEC
+    flags = 0x0000  # GAA_FLAG_NONE
+    size = wt.ULONG(15000)
+    buf = ctypes.create_string_buffer(size.value)
+
+    for _ in range(3):
+        ret = iphlpapi.GetAdaptersAddresses(family, flags, None, buf, ctypes.byref(size))
+        if ret == 0:
+            break
+        if ret == 111:  # ERROR_BUFFER_OVERFLOW
+            buf = ctypes.create_string_buffer(size.value + 4096)
+            continue
+        return None
+
+    ignore_keywords = [
+        "wfp ", "qos packet scheduler", "lightweight filter", "filter driver",
+        "hyper-v virtual switch", "vswitch", "vethernet",
+        "virtual filtering platform", "npcap", "teredo",
+        "isatap", "6to4", "本地连接*", "local area connection*",
+    ]
+
+    result = []
+    ptr = ctypes.cast(buf, ctypes.POINTER(_IP_ADAPTER_ADDRESSES_LH))
+    while ptr:
+        addr = ptr.contents
+        if addr.OperStatus == 1 and addr.IfType not in (24, 131):  # IfOperStatusUp, exclude Loopback/Tunnel
+            name = (addr.FriendlyName or "").strip()
+            if name and not any(k in name.lower() for k in ignore_keywords) and name not in result:
+                result.append(name)
+        ptr = addr.Next
+    return result
+
+
 def get_connected_interfaces():
+    via_api = _get_interfaces_via_iphlpapi()
+    if via_api is not None:
+        return via_api
+
     try:
         out = subprocess.check_output(
             ["netsh", "interface", "show", "interface"],
@@ -274,6 +357,13 @@ def get_connected_interfaces():
     except Exception:
         return []
 
+    ignore_keywords = [
+        "wfp ", "qos packet scheduler", "lightweight filter", "filter driver",
+        "hyper-v virtual switch", "vswitch", "vethernet",
+        "virtual filtering platform", "npcap", "teredo",
+        "isatap", "6to4", "本地连接*", "local area connection*",
+    ]
+
     connected = []
     for line in text.splitlines():
         line = line.strip()
@@ -282,7 +372,11 @@ def get_connected_interfaces():
         if ("已连接" in line) or ("Connected" in line):
             parts = line.split(None, 3)
             if len(parts) >= 4:
-                connected.append(parts[3].strip())
+                name = parts[3].strip()
+                if any(k in name.lower() for k in ignore_keywords):
+                    continue
+                if name not in connected:
+                    connected.append(name)
     return connected
 
 
@@ -432,6 +526,56 @@ def delete_firewall_rule(rule_name: str):
         return False, str(e)
 
 
+def sync_new_interfaces_to_existing_rules(new_interfaces: list[str], all_physical_interfaces: list[str]):
+    new_nics = list(dict.fromkeys(i for i in new_interfaces if i))
+    if not new_nics:
+        return [], []
+    phys_set = set(all_physical_interfaces)
+    existing_rules = list_firewall_rules()
+    if not existing_rules:
+        return [], []
+
+    by_prog: dict[str, set[str]] = {}
+    for r in existing_rules:
+        prog = (r.get("program") or "").strip()
+        if not prog:
+            continue
+        s = by_prog.setdefault(prog, set())
+        for nic in (r.get("interfaces") or []):
+            if nic in phys_set:
+                s.add(nic)
+
+    updates = []
+    for prog, if_set in by_prog.items():
+        before = len(if_set)
+        if_set.update(new_nics)
+        if len(if_set) == before:
+            continue
+        exe_name = os.path.splitext(os.path.basename(prog))[0]
+        short_hash = hashlib.md5(prog.lower().encode("utf-8")).hexdigest()[:6]
+        rule_name = f"{FW_PREFIX}{exe_name}_{short_hash}"
+        updates.append((prog, rule_name, sorted(if_set)))
+
+    if not updates:
+        return [], []
+
+    # 合并为单次 PowerShell 调用，避免每个程序各拉起一次提权进程
+    cmds = []
+    for prog, rule_name, ifaces in updates:
+        if_array = "@(" + ",".join(_ps_quote(i) for i in ifaces) + ")"
+        cmds.append(
+            f"Remove-NetFirewallRule -DisplayName {_ps_quote(rule_name)} -ErrorAction SilentlyContinue; "
+            f"New-NetFirewallRule -DisplayName {_ps_quote(rule_name)} "
+            f"-Direction Outbound -Action Block -Protocol UDP "
+            f"-Program {_ps_quote(prog)} -InterfaceAlias {if_array} -Profile Any | Out-Null"
+        )
+    try:
+        _run_ps("; ".join(cmds), require_admin=True, timeout=30)
+        return [u[1] for u in updates], [os.path.basename(u[0]) for u in updates]
+    except Exception:
+        return [], []
+
+
 class HelperState:
     def __init__(self):
         if not CONFIG_PATH.exists():
@@ -467,6 +611,11 @@ class HelperState:
         self.tun_active = False
         self.tun_interfaces = []
         self.connected_interfaces = []
+        self._last_physical_interfaces = set()
+        self._physical_baseline_ready = False
+        self._last_sync_sig = ""
+        self._last_sync_ts = 0.0
+        self.pending_fw_notices = []
         self.current_mode = "INIT"
         self.current_log_file = ""
         self.logs = deque(maxlen=500)
@@ -548,6 +697,12 @@ class HelperState:
         with self.lock:
             tuns = set(self.tun_interfaces)
             return [i for i in self.connected_interfaces if i not in tuns]
+
+    def consume_fw_notices(self):
+        with self.lock:
+            notices = list(self.pending_fw_notices)
+            self.pending_fw_notices.clear()
+            return notices
 
     def rebuild_pac(self, apply_registry=True):
         with self.lock:
@@ -706,10 +861,39 @@ def tun_monitor_loop(state: HelperState):
     while not state.stop_event.is_set():
         connected = get_connected_interfaces()
         tuns = [name for name in connected if any(k in name.lower() for k in keywords)]
+        tun_set = set(tuns)
+        physical = [n for n in connected if n not in tun_set]
+        new_nics = []
+        should_sync = False
+
         with state.lock:
             state.connected_interfaces = connected
             state.tun_interfaces = tuns
             state.tun_active = len(tuns) > 0
+            if not state._physical_baseline_ready:
+                state._physical_baseline_ready = True
+            else:
+                new_nics = [n for n in physical if n not in state._last_physical_interfaces]
+            state._last_physical_interfaces = set(physical)
+
+            if new_nics:
+                sig = "|".join(sorted(n.lower() for n in new_nics)) + "::" + "|".join(sorted(n.lower() for n in physical))
+                now = time.monotonic()
+                if sig != state._last_sync_sig or (now - state._last_sync_ts) > 6.0:
+                    state._last_sync_sig = sig
+                    state._last_sync_ts = now
+                    should_sync = True
+
+        if should_sync and new_nics:
+            added_rules, progs = sync_new_interfaces_to_existing_rules(new_nics, physical)
+            if added_rules:
+                msg = _t(
+                    f"检测到新物理网卡 [{', '.join(new_nics)}]，已自动为 {', '.join(sorted(set(progs)))} 补建 UDP 防火墙规则",
+                    f"Detected new physical NIC(s) [{', '.join(new_nics)}]; auto-updated UDP firewall rules for {', '.join(sorted(set(progs)))}",
+                )
+                with state.lock:
+                    state.pending_fw_notices.append(msg)
+
         state.sync_mode()
         state.stop_event.wait(1.5)
 
@@ -899,6 +1083,7 @@ def make_handler(state: HelperState, server_ref: list, tray_ref: list):
                     "is_admin": is_admin(),
                     "physical_interfaces": state.physical_interfaces(),
                     "rules": list_firewall_rules(),
+                    "notices": state.consume_fw_notices(),
                 })
                 return
 
@@ -1035,6 +1220,9 @@ class QuietHTTPServer(ThreadingHTTPServer):
 
 
 def main():
+    if relaunch_as_admin():
+        return
+
     mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\v2helper_single_instance")
     if ctypes.windll.kernel32.GetLastError() == 183:
         webbrowser.open("http://127.0.0.1:18080/")

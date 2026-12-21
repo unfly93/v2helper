@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Diagnostics;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
@@ -77,7 +78,7 @@ public static class SystemServices
         {
             string[] ignoreKeywords =
             [
-                "wfp ", "qos packet scheduler", "lightweight filter",
+                "wfp ", "qos packet scheduler", "lightweight filter", "filter driver",
                 "hyper-v virtual switch", "vswitch", "vethernet",
                 "virtual filtering platform", "npcap", "teredo",
                 "isatap", "6to4", "本地连接*", "local area connection*"
@@ -120,6 +121,36 @@ public static class SystemServices
                    .ToList();
     }
 
+    private static List<string> ExtractComInterfaces(object? rawInterfaces)
+    {
+        var ifaces = new List<string>();
+        if (rawInterfaces == null) return ifaces;
+
+        if (rawInterfaces is object[] arr)
+        {
+            foreach (var item in arr)
+            {
+                string? s = item?.ToString();
+                if (!string.IsNullOrWhiteSpace(s)) ifaces.Add(s);
+            }
+            return ifaces;
+        }
+
+        if (rawInterfaces is IEnumerable enumerable)
+        {
+            foreach (var item in enumerable)
+            {
+                string? s = item?.ToString();
+                if (!string.IsNullOrWhiteSpace(s)) ifaces.Add(s);
+            }
+            return ifaces;
+        }
+
+        string? single = rawInterfaces.ToString();
+        if (!string.IsNullOrWhiteSpace(single)) ifaces.Add(single);
+        return ifaces;
+    }
+
     public static List<object> ListFirewallRules()
     {
         var result = new List<object>();
@@ -132,12 +163,7 @@ public static class SystemServices
             {
                 string name = rule.Name ?? "";
                 if (!name.StartsWith(FwPrefix, StringComparison.OrdinalIgnoreCase)) continue;
-                var ifaces = new List<string>();
-                if (rule.Interfaces is object[] arr)
-                {
-                    foreach (var item in arr)
-                        if (item != null) ifaces.Add(item.ToString()!);
-                }
+                var ifaces = ExtractComInterfaces((object?)rule.Interfaces);
                 result.Add(new
                 {
                     name,
@@ -164,18 +190,18 @@ public static class SystemServices
             Verb = "runas",
             WindowStyle = ProcessWindowStyle.Hidden
         };
-        using var proc = Process.Start(psi) ?? throw new Exception("无法启动提权进程");
+        using var proc = Process.Start(psi) ?? throw new Exception(L10n.T("无法启动提权进程", "Failed to start elevated process."));
         proc.WaitForExit(20000);
-        if (proc.ExitCode != 0) throw new Exception($"PowerShell 退出码: {proc.ExitCode}");
+        if (proc.ExitCode != 0) throw new Exception(L10n.T($"PowerShell 退出码: {proc.ExitCode}", $"PowerShell exited with code: {proc.ExitCode}"));
     }
 
     public static (bool Ok, string Message) AddFirewallRule(string programPath, List<string> interfaces)
     {
         string prog = programPath.Trim().Trim('"', '\'');
         if (string.IsNullOrWhiteSpace(prog) || !prog.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-            return (false, "请输入有效的 .exe 程序路径");
+            return (false, L10n.T("请输入有效的 .exe 程序路径", "Please enter a valid .exe program path."));
         if (interfaces.Count == 0)
-            return (false, "请至少选择一个物理网卡");
+            return (false, L10n.T("请至少选择一个物理网卡", "Please select at least one physical NIC."));
 
         string exeName = Path.GetFileNameWithoutExtension(prog);
         string hash = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(prog.ToLowerInvariant())))[..6].ToLowerInvariant();
@@ -211,14 +237,14 @@ public static class SystemServices
         }
         catch (Exception ex)
         {
-            return (false, $"添加失败: {ex.Message}");
+            return (false, L10n.T($"添加失败: {ex.Message}", $"Failed to add rule: {ex.Message}"));
         }
     }
 
     public static (bool Ok, string Message) ToggleFirewallRule(string ruleName, bool enabled)
     {
         if (!ruleName.StartsWith(FwPrefix, StringComparison.OrdinalIgnoreCase))
-            return (false, "仅允许操作本工具创建的规则");
+            return (false, L10n.T("仅允许操作本工具创建的规则", "Only rules created by this tool can be modified."));
         try
         {
             if (IsAdmin())
@@ -240,7 +266,7 @@ public static class SystemServices
     public static (bool Ok, string Message) DeleteFirewallRule(string ruleName)
     {
         if (!ruleName.StartsWith(FwPrefix, StringComparison.OrdinalIgnoreCase))
-            return (false, "仅允许删除本工具创建的规则");
+            return (false, L10n.T("仅允许删除本工具创建的规则", "Only rules created by this tool can be deleted."));
         try
         {
             if (IsAdmin())
@@ -255,5 +281,62 @@ public static class SystemServices
             return (true, "ok");
         }
         catch (Exception ex) { return (false, ex.Message); }
+    }
+
+    public static (List<string> AddedRules, List<string> Programs) SyncNewInterfacesToExistingRules(
+        IEnumerable<string> newInterfaces,
+        IEnumerable<string> allPhysicalInterfaces)
+    {
+        var addedRules = new List<string>();
+        var touchedPrograms = new List<string>();
+
+        var newList = newInterfaces
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (newList.Count == 0) return (addedRules, touchedPrograms);
+
+        var physSet = new HashSet<string>(
+            allPhysicalInterfaces.Where(s => !string.IsNullOrWhiteSpace(s)),
+            StringComparer.OrdinalIgnoreCase);
+
+        var existingRules = ListFirewallRules();
+        var byProgram = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (dynamic rule in existingRules)
+        {
+            string prog = (string)(rule.program ?? "");
+            if (string.IsNullOrWhiteSpace(prog)) continue;
+            if (!byProgram.TryGetValue(prog, out var ifSet))
+            {
+                ifSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                byProgram[prog] = ifSet;
+            }
+            if (rule.interfaces is IEnumerable ifList)
+            {
+                foreach (var item in ifList)
+                {
+                    string? nic = item?.ToString();
+                    if (!string.IsNullOrWhiteSpace(nic) && physSet.Contains(nic))
+                        ifSet.Add(nic);
+                }
+            }
+        }
+
+        foreach (var (prog, ifSet) in byProgram)
+        {
+            int beforeCount = ifSet.Count;
+            foreach (var nic in newList) ifSet.Add(nic);
+            if (ifSet.Count == beforeCount) continue;
+
+            var (ok, ruleName) = AddFirewallRule(prog, ifSet.ToList());
+            if (ok)
+            {
+                addedRules.Add(ruleName);
+                touchedPrograms.Add(Path.GetFileName(prog));
+            }
+        }
+
+        return (addedRules, touchedPrograms);
     }
 }

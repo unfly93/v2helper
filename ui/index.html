@@ -6,237 +6,513 @@
 <title>v2helper 控制台</title>
 <style>
   :root {
-    --bg: #0f172a; --card: #1e293b; --border: #334155;
-    --text: #e2e8f0; --muted: #94a3b8;
-    --green: #22c55e; --blue: #38bdf8; --amber: #f59e0b; --red: #ef4444;
+    --bg: #0b1120;
+    --sidebar: #0f172a;
+    --card: #162032;
+    --card-hover: #1e293b;
+    --border: #263449;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --green: #22c55e;
+    --blue: #38bdf8;
+    --amber: #f59e0b;
+    --red: #ef4444;
   }
   * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
   body {
-    margin: 0; padding: 16px; background: var(--bg); color: var(--text);
-    font-family: "Segoe UI", system-ui, sans-serif; font-size: 14px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13.5px;
+    display: flex;
+    overflow: hidden;
   }
-  .top {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
-    background: var(--card); border: 1px solid var(--border);
-    border-radius: 10px; padding: 12px 16px; margin-bottom: 12px;
+
+  /* 左侧边栏 */
+  .sidebar {
+    width: 228px;
+    flex-shrink: 0;
+    background: var(--sidebar);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 16px 12px;
+    gap: 14px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px;
+  }
+  .brand-title {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .brand-dot {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 8px rgba(34,197,94,.6);
+  }
+  .brand-dot.TUN { background: var(--blue); box-shadow: 0 0 8px rgba(56,189,248,.6); }
+  .brand-dot.PAUSED { background: var(--amber); box-shadow: 0 0 8px rgba(245,158,11,.6); }
+
+  .status-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
   .badge {
-    padding: 4px 10px; border-radius: 999px; font-weight: 600; font-size: 13px;
+    display: inline-block;
+    width: fit-content;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-weight: 600;
+    font-size: 12px;
   }
-  .badge-PAC { background: rgba(34,197,94,.18); color: var(--green); }
-  .badge-TUN { background: rgba(56,189,248,.18); color: var(--blue); }
-  .badge-PAUSED { background: rgba(245,158,11,.18); color: var(--amber); }
-  .meta { color: var(--muted); font-size: 12px; }
+  .badge-PAC { background: rgba(34,197,94,.16); color: var(--green); }
+  .badge-TUN { background: rgba(56,189,248,.16); color: var(--blue); }
+  .badge-PAUSED { background: rgba(245,158,11,.16); color: var(--amber); }
+  .meta { color: var(--muted); font-size: 12px; line-height: 1.45; word-break: break-all; }
+
+  .nav {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1;
+  }
+  .nav-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    color: var(--muted);
+    font-weight: 500;
+    border: 1px solid transparent;
+    transition: all .15s;
+    user-select: none;
+  }
+  .nav-item:hover { background: rgba(255,255,255,.04); color: var(--text); }
+  .nav-item.active {
+    background: rgba(56,189,248,.12);
+    color: var(--blue);
+    border-color: rgba(56,189,248,.28);
+  }
+  .nav-pill {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(148,163,184,.16);
+    color: var(--muted);
+  }
+  .nav-dot-warn {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--red);
+    display: none;
+  }
+  .nav-dot-warn.show { display: inline-block; }
+
+  .side-footer {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .side-footer-row { display: flex; gap: 6px; }
+  .side-footer-row button { flex: 1; }
+
+  /* 右侧主工作区 */
+  .main {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    padding: 16px 20px;
+    overflow: hidden;
+  }
+  .view {
+    display: none;
+    flex-direction: column;
+    height: 100%;
+    gap: 12px;
+    overflow: hidden;
+  }
+  .view.active { display: flex; }
+  .view-scroll { overflow-y: auto; padding-right: 4px; }
+
+  .view-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+  .view-title { font-size: 17px; font-weight: 700; margin-right: 6px; }
   .spacer { flex: 1; }
+
   button {
-    cursor: pointer; border: 1px solid var(--border); background: #0f172a;
-    color: var(--text); padding: 6px 12px; border-radius: 6px; font-size: 12px;
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 7px;
+    font-size: 12px;
+    transition: border-color .15s, background .15s;
+    white-space: nowrap;
   }
-  button:hover { border-color: var(--blue); }
+  button:hover { border-color: var(--blue); background: var(--card-hover); }
   button:disabled { opacity: 0.5; cursor: not-allowed; }
-  .btn-proxy { border-color: rgba(56,189,248,.5); color: var(--blue); }
-  .btn-direct { border-color: rgba(34,197,94,.5); color: var(--green); }
-  .btn-warn { border-color: rgba(245,158,11,.5); color: var(--amber); }
-  .btn-danger { border-color: rgba(239,68,68,.5); color: var(--red); }
-  .lang-btn { color: var(--muted); font-size: 12px; padding: 6px 10px; }
+  .btn-proxy { border-color: rgba(56,189,248,.45); color: var(--blue); }
+  .btn-direct { border-color: rgba(34,197,94,.45); color: var(--green); }
+  .btn-warn { border-color: rgba(245,158,11,.45); color: var(--amber); }
+  .btn-danger { border-color: rgba(239,68,68,.45); color: var(--red); }
   .lang-btn .active { color: var(--blue); font-weight: 700; }
 
-  details.guide {
-    background: rgba(30, 41, 59, 0.7); border: 1px solid var(--border);
-    border-radius: 10px; padding: 8px 14px; margin-bottom: 10px; font-size: 12.5px;
+  input[type="text"], select {
+    background: var(--sidebar);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 7px 11px;
+    border-radius: 7px;
+    outline: none;
+    font-size: 13px;
   }
-  details.guide summary {
-    cursor: pointer; color: var(--blue); font-weight: 600; user-select: none;
+  input[type="text"]:focus, select:focus { border-color: var(--blue); }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
-  details.guide ul {
-    margin: 8px 0 4px 0; padding-left: 18px; color: var(--muted); line-height: 1.65;
-  }
-  details.guide strong { color: var(--text); }
-  details.guide code {
-    background: #0f172a; padding: 1px 5px; border-radius: 4px;
-    color: var(--text); font-family: Consolas, monospace; font-size: 12px;
-  }
+  .card-grow { flex: 1; min-height: 0; }
+  .list { overflow-y: auto; flex: 1; min-height: 0; }
 
   .hint {
-    background: rgba(15, 23, 42, 0.6); border-left: 3px solid var(--border);
-    padding: 6px 10px; border-radius: 4px; margin-bottom: 10px;
-    color: var(--muted); font-size: 12px; line-height: 1.5;
+    background: rgba(15, 23, 42, 0.7);
+    border-left: 3px solid var(--border);
+    padding: 8px 12px;
+    border-radius: 6px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.55;
   }
   .hint-blue { border-left-color: var(--blue); }
   .hint-green { border-left-color: var(--green); }
   .hint-amber { border-left-color: var(--amber); }
+  .hint strong { color: var(--text); }
+  .hint code {
+    background: var(--bg); padding: 1px 5px; border-radius: 4px;
+    color: var(--text); font-family: Consolas, monospace; font-size: 11.5px;
+  }
 
-  .bar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
-  input[type="text"], select {
-    background: var(--card); border: 1px solid var(--border);
-    color: var(--text); padding: 8px 12px; border-radius: 8px; outline: none;
-  }
-  input[type="text"] { flex: 1; min-width: 200px; }
-  input[type="text"]:focus, select:focus { border-color: var(--blue); }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .bar input[type="text"] { flex: 1; min-width: 200px; }
 
-  .grid {
-    display: grid; grid-template-columns: 1.6fr 1fr; gap: 14px; margin-bottom: 14px;
+  .recent-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 8px;
+    border-top: 1px solid rgba(38,52,73,.75);
   }
-  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .recent-label { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .recent-items { display: flex; flex-wrap: wrap; gap: 6px; flex: 1; min-width: 0; }
+  .mini-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-family: Consolas, monospace;
+    font-size: 11.5px;
+    background: var(--sidebar);
+    border: 1px solid var(--border);
+  }
+  .mini-chip.proxy { border-color: rgba(56,189,248,.35); color: var(--blue); }
+  .mini-chip.direct { border-color: rgba(34,197,94,.35); color: var(--green); }
+  .link-btn {
+    border: none;
+    background: transparent;
+    color: var(--blue);
+    padding: 2px 4px;
+    font-size: 12px;
+  }
+  .link-btn:hover { background: rgba(56,189,248,.1); text-decoration: underline; }
 
-  .panel {
-    background: var(--card); border: 1px solid var(--border);
-    border-radius: 10px; padding: 12px; display: flex; flex-direction: column;
-  }
-  .panel-fixed { max-height: 480px; }
-  .panel-head {
-    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px;
-    font-weight: 600;
-  }
-  .list { overflow-y: auto; flex: 1; }
   .row {
-    display: flex; align-items: center; gap: 8px; padding: 7px 6px;
-    border-bottom: 1px solid rgba(51,65,85,.6); font-size: 13px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 8px;
+    border-bottom: 1px solid rgba(38,52,73,.7);
+    font-size: 13px;
   }
   .row:hover { background: rgba(255,255,255,.03); }
-  .host { flex: 1; font-family: Consolas, monospace; word-break: break-all; }
+  .host {
+    flex: 1;
+    min-width: 0;
+    font-family: Consolas, monospace;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .tag {
-    font-size: 11px; padding: 2px 6px; border-radius: 4px;
-    background: rgba(148,163,184,.15); color: var(--muted); white-space: nowrap;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: rgba(148,163,184,.14);
+    color: var(--muted);
+    white-space: nowrap;
   }
-  .tag-proxy { color: var(--blue); background: rgba(56,189,248,.12); }
-  .tag-direct { color: var(--green); background: rgba(34,197,94,.12); }
-  .tag-block { color: var(--red); background: rgba(239,68,68,.12); }
+  .tag-proxy { color: var(--blue); background: rgba(56,189,248,.13); }
+  .tag-direct { color: var(--green); background: rgba(34,197,94,.13); }
+  .tag-block { color: var(--red); background: rgba(239,68,68,.13); }
   .tag-warn { color: var(--amber); background: rgba(245,158,11,.15); }
-  .rule-section { margin-bottom: 12px; }
-  .rule-title { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
-  .chip-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
-  .chip {
-    display: inline-flex; align-items: center; gap: 6px;
-    background: #0f172a; border: 1px solid var(--border);
-    padding: 4px 8px; border-radius: 6px; font-family: Consolas, monospace; font-size: 12px;
+
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    flex: 1;
+    min-height: 0;
   }
-  .chip span.del { cursor: pointer; color: var(--red); font-weight: bold; }
-  .nic-checks { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+  .chip-wrap { display: flex; flex-wrap: wrap; gap: 7px; align-content: flex-start; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--sidebar);
+    border: 1px solid var(--border);
+    padding: 5px 9px;
+    border-radius: 6px;
+    font-family: Consolas, monospace;
+    font-size: 12px;
+  }
+  .chip .del { cursor: pointer; color: var(--red); font-weight: 700; }
+
+  .nic-checks { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .guide-list { margin: 0; padding-left: 18px; color: var(--muted); line-height: 1.75; font-size: 13px; }
+  .guide-list strong { color: var(--text); }
+  .guide-list code {
+    background: var(--bg); padding: 1px 5px; border-radius: 4px;
+    color: var(--text); font-family: Consolas, monospace; font-size: 12px;
+  }
+
+  /* 窄屏自动切为顶部导航 */
+  @media (max-width: 780px) {
+    body { flex-direction: column; overflow: auto; }
+    .sidebar { width: 100%; border-right: none; border-bottom: 1px solid var(--border); padding: 12px; }
+    .nav { flex-direction: row; flex-wrap: wrap; }
+    .main { height: auto; overflow: visible; padding: 12px; }
+    .two-col { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
 
-<div class="top">
-  <span id="modeBadge" class="badge badge-PAC">连接中...</span>
-  <div>
+<!-- 左侧经典导航栏 -->
+<aside class="sidebar">
+  <div class="brand">
+    <div class="brand-title">
+      <span id="brandDot" class="brand-dot"></span>
+      <span>v2helper</span>
+    </div>
+    <button id="langBtn" class="lang-btn" onclick="toggleLang()">中 / EN</button>
+  </div>
+
+  <div class="status-card">
+    <span id="modeBadge" class="badge badge-PAC">连接中...</span>
     <div id="pacInfo" class="meta">PAC v-</div>
     <div id="nicInfo" class="meta">-</div>
+    <div id="logFile" class="meta">-</div>
   </div>
-  <div class="spacer"></div>
-  <span id="logFile" class="meta">-</span>
-  <button id="langBtn" class="lang-btn" onclick="toggleLang()">中 / EN</button>
-  <button id="togglePauseBtn" onclick="togglePause()" data-i18n="pausePac">暂停 PAC</button>
-  <button class="btn-danger" onclick="shutdownApp()" data-i18n="safeExit">安全退出</button>
-</div>
 
-<details id="cfgPanel" class="guide">
-  <summary id="cfgSummary" data-i18n="cfgSummary">v2rayN 目录设置（自动推导 guiLogs 与 geosite.dat）</summary>
-  <div class="bar" style="margin-top:10px;margin-bottom:6px;">
-    <input id="v2DirInput" type="text" data-i18n-placeholder="cfgPlaceholder" placeholder="粘贴 v2rayN 根目录（如 D:\v2rayN），或点击右侧自动检测运行中的 v2rayN.exe" />
-    <button class="btn-proxy" onclick="detectV2Dir()" data-i18n="autoDetect">自动检测</button>
-    <button id="saveCfgBtn" class="btn-direct" onclick="saveV2Dir()" data-i18n="saveReload">保存并热重载</button>
+  <nav class="nav">
+    <div class="nav-item active" data-tab="logs" onclick="switchTab('logs')">
+      <span data-i18n="navLogs">实时域名流</span>
+      <span id="logCountPill" class="nav-pill">0</span>
+    </div>
+    <div class="nav-item" data-tab="rules" onclick="switchTab('rules')">
+      <span data-i18n="navRules">分流规则</span>
+      <span id="ruleCountPill" class="nav-pill">0</span>
+    </div>
+    <div class="nav-item" data-tab="firewall" onclick="switchTab('firewall')">
+      <span data-i18n="navFirewall">UDP 防火墙</span>
+      <span id="fwCountPill" class="nav-pill">0</span>
+    </div>
+    <div class="nav-item" data-tab="settings" onclick="switchTab('settings')">
+      <span data-i18n="navSettings">设置与说明</span>
+      <span id="cfgWarnDot" class="nav-dot-warn"></span>
+    </div>
+  </nav>
+
+  <div class="side-footer">
+    <div class="side-footer-row">
+      <button id="togglePauseBtn" onclick="togglePause()" data-i18n="pausePac">暂停 PAC</button>
+      <button class="btn-danger" onclick="shutdownApp()" data-i18n="safeExit">安全退出</button>
+    </div>
   </div>
-  <div id="cfgStatus" class="meta" data-i18n="cfgLoading">正在读取路径状态...</div>
-</details>
+</aside>
 
-<details class="guide">
-  <summary data-i18n="guideSummary">使用说明与 v2rayN 前置检查（点击展开）</summary>
-  <ul>
-    <li data-i18n-html="guide1"></li>
-    <li data-i18n-html="guide2"></li>
-    <li data-i18n-html="guide3"></li>
-    <li data-i18n-html="guide4"></li>
-    <li data-i18n-html="guide5"></li>
-  </ul>
-</details>
+<!-- 右侧主工作区 -->
+<main class="main">
 
-<div class="bar">
-  <input id="manualInput" type="text" data-i18n-placeholder="manualPlaceholder" placeholder="粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名..." />
-  <button class="btn-proxy" onclick="addManual('force_proxy')" data-i18n="btnForceProxy">+ 强制代理</button>
-  <button class="btn-direct" onclick="addManual('force_direct')" data-i18n="btnForceDirect">+ 强制直连</button>
-</div>
-
-<div class="grid">
-  <div class="panel panel-fixed">
-    <div class="panel-head">
-      <span data-i18n="streamTitle">实时 Xray 域名流</span>
-      <input id="filterInput" type="text" data-i18n-placeholder="filterPlaceholder" placeholder="过滤域名..." style="max-width:180px;padding:4px 8px;font-size:12px;" oninput="renderLogs()" />
-      <label class="meta" style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+  <!-- 视图 1：实时域名流 -->
+  <section id="view-logs" class="view active">
+    <div class="view-header">
+      <span class="view-title" data-i18n="streamTitle">实时 Xray 域名流</span>
+      <input id="filterInput" type="text" data-i18n-placeholder="filterPlaceholder" placeholder="过滤域名..." style="width:210px;padding:6px 10px;font-size:12.5px;" oninput="renderLogs()" />
+      <label class="meta" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
         <input id="rootMode" type="checkbox" checked /> <span data-i18n="rootDomain">一键加根域名</span>
       </label>
-      <label class="meta" style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+      <label class="meta" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
         <input id="domainOnly" type="checkbox" checked onchange="renderLogs()" /> <span data-i18n="domainOnly">仅看域名</span>
       </label>
       <div class="spacer"></div>
       <button onclick="clearLogs()" data-i18n="clear">清屏</button>
     </div>
-    <div id="logHint" class="hint hint-green"></div>
-    <div id="logList" class="list"></div>
-  </div>
 
-  <div class="panel panel-fixed">
-    <div class="panel-head">
-      <span data-i18n="rulesTitle">自定义分流规则</span>
+    <div id="logHint" class="hint hint-green"></div>
+
+    <div class="card" style="padding:10px 12px;gap:8px;">
+      <div class="bar">
+        <input id="quickRuleInput" type="text" data-i18n-placeholder="manualPlaceholder" placeholder="粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名..." />
+        <button class="btn-proxy" onclick="addQuickRule('force_proxy')" data-i18n="btnForceProxy">+ 强制代理</button>
+        <button class="btn-direct" onclick="addQuickRule('force_direct')" data-i18n="btnForceDirect">+ 强制直连</button>
+        <span id="quickRuleMsg" class="meta"></span>
+      </div>
+      <div class="recent-strip">
+        <span class="recent-label" data-i18n="recentAdded">最近添加：</span>
+        <div id="recentRulesPreview" class="recent-items"></div>
+        <button id="undoRecentBtn" class="link-btn" onclick="undoRecentRule()" data-i18n="undoRule">撤销</button>
+      </div>
+    </div>
+
+    <div class="card card-grow" style="padding:6px 10px;">
+      <div id="logList" class="list"></div>
+    </div>
+  </section>
+
+  <!-- 视图 2：自定义分流规则 -->
+  <section id="view-rules" class="view">
+    <div class="view-header">
+      <span class="view-title" data-i18n="rulesTitle">自定义分流规则</span>
       <div class="spacer"></div>
-      <span id="cnCount" class="meta">-</span>
+      <span id="cnCount" class="tag tag-direct">-</span>
+    </div>
+    <div class="bar">
+      <input id="manualInput" type="text" data-i18n-placeholder="manualPlaceholder" placeholder="粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名..." />
+      <button class="btn-proxy" onclick="addManual('force_proxy')" data-i18n="btnForceProxy">+ 强制代理</button>
+      <button class="btn-direct" onclick="addManual('force_direct')" data-i18n="btnForceDirect">+ 强制直连</button>
     </div>
     <div class="hint" data-i18n-html="rulesPriority"></div>
-    <div class="list">
-      <div class="rule-section">
-        <div class="rule-title" data-i18n="forceProxyTitle">强制代理 (force_proxy)</div>
-        <div id="proxyRules" class="chip-wrap"></div>
+    <div class="two-col">
+      <div class="card card-grow">
+        <div style="font-weight:600;color:var(--blue);" data-i18n="forceProxyTitle">强制代理 (force_proxy)</div>
+        <div id="proxyRules" class="chip-wrap list"></div>
       </div>
-      <div class="rule-section">
-        <div class="rule-title" data-i18n="forceDirectTitle">强制直连 (force_direct)</div>
-        <div id="directRules" class="chip-wrap"></div>
+      <div class="card card-grow">
+        <div style="font-weight:600;color:var(--green);" data-i18n="forceDirectTitle">强制直连 (force_direct)</div>
+        <div id="directRules" class="chip-wrap list"></div>
       </div>
     </div>
-  </div>
-</div>
+  </section>
 
-<div class="panel">
-  <div class="panel-head">
-    <span data-i18n="fwTitle">物理网卡 UDP 防火墙规则（防 WebRTC / QUIC 泄露）</span>
-    <span id="adminBadge" class="tag" data-i18n="adminChecking">检测权限中...</span>
-    <div class="spacer"></div>
-    <button onclick="loadProcesses()" data-i18n="refreshProc">刷新运行中进程</button>
-    <button onclick="loadFirewall()" data-i18n="refreshRules">刷新规则</button>
-  </div>
+  <!-- 视图 3：物理网卡 UDP 防火墙 -->
+  <section id="view-firewall" class="view">
+    <div class="view-header">
+      <span class="view-title" data-i18n="fwTitle">物理网卡 UDP 防火墙规则</span>
+      <span id="adminBadge" class="tag" data-i18n="adminChecking">检测权限中...</span>
+      <div class="spacer"></div>
+      <button onclick="loadProcesses()" data-i18n="refreshProc">刷新进程</button>
+      <button onclick="loadFirewall()" data-i18n="refreshRules">刷新规则</button>
+    </div>
+    <div class="hint hint-amber" data-i18n-html="fwHint"></div>
+    <div id="fwNoticeBanner" class="hint hint-blue" style="display:none;"></div>
+    <div class="card">
+      <div id="physNicBox" class="nic-checks meta" data-i18n="loadingNics">物理网卡加载中...</div>
+      <div class="bar">
+        <select id="procSelect" style="max-width:250px;" onchange="onSelectProc()">
+          <option value="">--</option>
+        </select>
+        <input id="progPathInput" type="text" data-i18n-placeholder="progPlaceholder" placeholder="或直接粘贴任意程序完整路径（如 C:\...\app.exe）" />
+        <button id="addFwBtn" class="btn-danger" onclick="addFirewallRule()" data-i18n="addFwBtn">+ 拦截物理网卡 UDP</button>
+      </div>
+    </div>
+    <div class="card card-grow" style="padding:6px 10px;">
+      <div id="fwList" class="list"></div>
+    </div>
+  </section>
 
-  <div class="hint hint-amber" data-i18n-html="fwHint"></div>
+  <!-- 视图 4：设置与说明 -->
+  <section id="view-settings" class="view view-scroll">
+    <div class="view-header">
+      <span class="view-title" data-i18n="navSettings">设置与说明</span>
+    </div>
+    <div class="card">
+      <div style="font-weight:600;" data-i18n="cfgSummary">v2rayN 目录设置（自动推导 guiLogs 与 geosite.dat）</div>
+      <div class="bar">
+        <input id="v2DirInput" type="text" data-i18n-placeholder="cfgPlaceholder" placeholder="粘贴 v2rayN 根目录（如 D:\v2rayN），或点击右侧自动检测运行中的 v2rayN.exe" />
+        <button class="btn-proxy" onclick="detectV2Dir()" data-i18n="autoDetect">自动检测</button>
+        <button id="saveCfgBtn" class="btn-direct" onclick="saveV2Dir()" data-i18n="saveReload">保存并热重载</button>
+      </div>
+      <div id="cfgStatus" class="meta" data-i18n="cfgLoading">正在读取路径状态...</div>
+    </div>
 
-  <div id="physNicBox" class="nic-checks meta" data-i18n="loadingNics">物理网卡加载中...</div>
+    <div class="card">
+      <div style="font-weight:600;" data-i18n="guideSummary">v2rayN 前置检查与使用说明</div>
+      <ul class="guide-list">
+        <li data-i18n-html="guide1"></li>
+        <li data-i18n-html="guide2"></li>
+        <li data-i18n-html="guide3"></li>
+        <li data-i18n-html="guide4"></li>
+        <li data-i18n-html="guide5"></li>
+      </ul>
+    </div>
+  </section>
 
-  <div class="bar" style="margin-bottom:10px;">
-    <select id="procSelect" style="max-width:260px;" onchange="onSelectProc()">
-      <option value="">--</option>
-    </select>
-    <input id="progPathInput" type="text" data-i18n-placeholder="progPlaceholder" placeholder="或直接粘贴任意程序完整路径（如 C:\...\app.exe）" />
-    <button id="addFwBtn" class="btn-danger" onclick="addFirewallRule()" data-i18n="addFwBtn">+ 拦截物理网卡 UDP</button>
-  </div>
-
-  <div id="fwList" class="list"></div>
-</div>
+</main>
 
 <script>
 const I18N = {
   zh: {
     htmlLang: "zh-CN",
     title: "v2helper 控制台",
+    navLogs: "实时域名流",
+    navRules: "分流规则",
+    navFirewall: "UDP 防火墙",
+    navSettings: "设置与说明",
     connecting: "连接中...",
     modePAC: "PAC 分流中",
-    modeTUN: "TUN 已接管 (自动退让)",
-    modePAUSED: "已暂停 (系统直连)",
-    connectedNics: "已连网卡",
+    modeTUN: "TUN 已接管",
+    modePAUSED: "已暂停 (直连)",
+    connectedNics: "网卡",
     none: "无",
     logLabel: "日志",
-    noLog: "(未检测到日志)",
+    noLog: "未检测到日志",
     pausePac: "暂停 PAC",
     resumeAuto: "恢复自动",
     safeExit: "安全退出",
     cfgSummary: "v2rayN 目录设置（自动推导 guiLogs 与 geosite.dat）",
-    cfgPlaceholder: "粘贴 v2rayN 根目录（如 D:\\v2rayN），或点击右侧自动检测运行中的 v2rayN.exe",
+    cfgPlaceholder: "粘贴 v2rayN 根目录（如 D:\\v2rayN），或点击自动检测",
     autoDetect: "自动检测",
     saveReload: "保存并热重载",
     reloading: "重载中...",
@@ -248,15 +524,18 @@ const I18N = {
     detectNotFound: "未检测到正在运行的 v2rayN.exe，请先启动 v2rayN 或手动粘贴目录路径。",
     cfgEmptyAlert: "请输入 v2rayN 根目录路径",
     saveFail: "保存失败",
-    guideSummary: "使用说明与 v2rayN 前置检查（点击展开）",
+    guideSummary: "v2rayN 前置检查与使用说明",
     guide1: "<strong>v2rayN 系统代理设置</strong>：请保持为 <code>不改变系统代理</code>，将系统 PAC 控制权完全交给本工具，避免切节点时覆盖注册表。",
     guide2: "<strong>模式自动联动</strong>：日常关闭 TUN 时由本工具提供本地 PAC 分流；开启 v2rayN 的 TUN 模式时，本工具会自动清空系统 PAC 退让，避免双重代理。",
-    guide3: "<strong>浏览器扩展</strong>：ZeroOmega 等代理扩展建议禁用或切为「系统代理」；配置好下方物理网卡 UDP 防火墙后，也可停用 WebRTC 限制扩展。",
+    guide3: "<strong>浏览器扩展</strong>：ZeroOmega 等代理扩展建议禁用或切为「系统代理」；配置好物理网卡 UDP 防火墙后，也可停用 WebRTC 限制扩展。",
     guide4: "<strong>TUN 实时域名调试</strong>：需在 v2rayN 中将 Core 日志等级设为 <code>info</code>，并在 TUN 设置中开启「流量探测 (Sniffing)」，即可自动从 <code>Verror_*.txt</code> 读取嗅探域名。",
-    guide5: "<strong>安全退出</strong>：关闭工具时请点击右上角「安全退出」，会自动清理 Windows 系统 PAC 注册表残留。",
+    guide5: "<strong>安全退出</strong>：关闭工具时请通过托盘右键或左下角「安全退出」，会自动清理 Windows 系统 PAC 注册表残留。",
     manualPlaceholder: "粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名...",
     btnForceProxy: "+ 强制代理",
     btnForceDirect: "+ 强制直连",
+    recentAdded: "最近添加：",
+    noRecentRules: "暂无新添加",
+    undoRule: "撤销",
     streamTitle: "实时 Xray 域名流",
     filterPlaceholder: "过滤域名...",
     rootDomain: "一键加根域名",
@@ -264,23 +543,23 @@ const I18N = {
     clear: "清屏",
     hintPAC: "PAC 模式：仅显示经过 Xray 的域名（国内直连站不经过 Xray 故不显示）；若国内站误走代理，点「直连」秒生效。",
     hintTUN: "TUN 模式：正在读取 Verror 嗅探路由日志（同时显示国内外域名，方便给 v2rayN 调路由）；点「直连/代理」会同步存入 PAC 规则供关 TUN 后使用。",
-    hintPAUSED: "已暂停：系统 PAC 已清空（全直连），点击右上角「恢复自动」重新接管。",
+    hintPAUSED: "已暂停：系统 PAC 已清空（全直连），点击左下角「恢复自动」重新接管。",
     rulesTitle: "自定义分流规则",
-    cnCountPrefix: "大陆白名单: ",
+    cnCountPrefix: "geosite 大陆白名单: ",
     cnCountSuffix: " 条",
-    rulesPriority: "PAC 匹配优先级：<strong>局域网直连</strong> &gt; <strong>强制代理</strong> &gt; <strong>强制直连</strong> &gt; <strong>geosite 大陆白名单（布隆过滤器，0.01% 误判）</strong> &gt; <strong>默认走代理</strong>。外网若偶发被误判直连，手动加「强制代理」即可永久覆盖。",
+    rulesPriority: "PAC 匹配优先级：<strong>局域网直连</strong> &gt; <strong>强制代理</strong> &gt; <strong>强制直连</strong> &gt; <strong>geosite 大陆白名单（布隆过滤器，0.01% 误判）</strong> &gt; <strong>默认走代理</strong>。",
     forceProxyTitle: "强制代理 (force_proxy)",
     forceDirectTitle: "强制直连 (force_direct)",
-    empty: "暂无",
+    empty: "暂无规则",
     btnDirect: "直连",
     btnProxy: "代理",
-    fwTitle: "物理网卡 UDP 防火墙规则（防 WebRTC / QUIC 泄露）",
+    fwTitle: "物理网卡 UDP 防火墙规则",
     adminChecking: "检测权限中...",
     adminYes: "管理员权限（免 UAC）",
     adminNo: "普通权限（修改时弹 UAC）",
-    refreshProc: "刷新运行中进程",
+    refreshProc: "刷新进程",
     refreshRules: "刷新规则",
-    fwHint: "支持任意程序（Chrome、Edge、桌面客户端等）。规则仅拦截所选<strong>物理网卡</strong>的出站 UDP，<strong>不影响 TUN 虚拟网卡</strong>；所有规则均带 <code>V2Helper_NoPhysUDP_</code> 前缀，可随时一键停用或删除，不污染系统原有规则。",
+    fwHint: "支持任意程序（Chrome、Edge、桌面客户端等）。规则仅拦截所选<strong>物理网卡</strong>的出站 UDP（防 WebRTC / QUIC 泄露），<strong>不影响 TUN 虚拟网卡</strong>；所有规则均带 <code>V2Helper_NoPhysUDP_</code> 前缀，可随时停用或删除。",
     loadingNics: "物理网卡加载中...",
     noPhysNics: "未检测到已连接的物理网卡",
     targetNics: "作用物理网卡：",
@@ -304,19 +583,23 @@ const I18N = {
   en: {
     htmlLang: "en",
     title: "v2helper Console",
+    navLogs: "Live Logs",
+    navRules: "Routing Rules",
+    navFirewall: "UDP Firewall",
+    navSettings: "Settings & Guide",
     connecting: "Connecting...",
     modePAC: "PAC Active",
-    modeTUN: "TUN Active (PAC Paused)",
-    modePAUSED: "Paused (System Direct)",
-    connectedNics: "Interfaces",
+    modeTUN: "TUN Active",
+    modePAUSED: "Paused (Direct)",
+    connectedNics: "NICs",
     none: "None",
     logLabel: "Log",
-    noLog: "(No log found)",
+    noLog: "No log found",
     pausePac: "Pause PAC",
     resumeAuto: "Resume Auto",
     safeExit: "Safe Exit",
     cfgSummary: "v2rayN Directory (auto-resolves guiLogs & geosite.dat)",
-    cfgPlaceholder: "Paste v2rayN root folder (e.g. D:\\v2rayN), or click Auto Detect for running v2rayN.exe",
+    cfgPlaceholder: "Paste v2rayN root folder (e.g. D:\\v2rayN), or click Auto Detect",
     autoDetect: "Auto Detect",
     saveReload: "Save & Reload",
     reloading: "Reloading...",
@@ -328,7 +611,7 @@ const I18N = {
     detectNotFound: "Running v2rayN.exe not found. Please start v2rayN first or paste the folder path manually.",
     cfgEmptyAlert: "Please enter the v2rayN root directory path.",
     saveFail: "Failed to save",
-    guideSummary: "Usage Guide & v2rayN Checklist (Click to expand)",
+    guideSummary: "v2rayN Checklist & Usage Guide",
     guide1: "<strong>v2rayN System Proxy</strong>: Keep it set to <code>Do not change system proxy</code> so v2helper owns the system PAC registry without conflicts.",
     guide2: "<strong>Auto Mode Switching</strong>: Uses local PAC when TUN is off; automatically clears system PAC when v2rayN TUN is turned on to avoid double proxying.",
     guide3: "<strong>Browser Extensions</strong>: Disable or switch proxy extensions like ZeroOmega to System Proxy. Once physical UDP firewall rules are active, WebRTC limiter extensions can also be turned off.",
@@ -337,6 +620,9 @@ const I18N = {
     manualPlaceholder: "Paste any URL or domain (e.g. https://sub.example.com/path)...",
     btnForceProxy: "+ Force Proxy",
     btnForceDirect: "+ Force Direct",
+    recentAdded: "Recent:",
+    noRecentRules: "None yet",
+    undoRule: "Undo",
     streamTitle: "Live Xray Domain Stream",
     filterPlaceholder: "Filter domains...",
     rootDomain: "Root domain",
@@ -344,23 +630,23 @@ const I18N = {
     clear: "Clear",
     hintPAC: "PAC mode: Only traffic routed through Xray appears here (bypassed CN sites skip Xray). Click \"Direct\" to bypass misrouted domains immediately.",
     hintTUN: "TUN mode: Reading sniffed routing logs from Verror (shows both direct & proxy domains for v2rayN debugging). Rule clicks are also saved for PAC mode.",
-    hintPAUSED: "Paused: System PAC is cleared (direct). Click \"Resume Auto\" in the top right to re-enable.",
+    hintPAUSED: "Paused: System PAC is cleared (direct). Click \"Resume Auto\" in the bottom left to re-enable.",
     rulesTitle: "Custom Routing Rules",
-    cnCountPrefix: "CN Bypass: ",
+    cnCountPrefix: "geosite CN Bypass: ",
     cnCountSuffix: "",
-    rulesPriority: "PAC priority: <strong>LAN Direct</strong> &gt; <strong>Force Proxy</strong> &gt; <strong>Force Direct</strong> &gt; <strong>geosite CN list (Bloom filter, 0.01% FP)</strong> &gt; <strong>Default Proxy</strong>. Add false-positive sites to Force Proxy to override permanently.",
+    rulesPriority: "PAC priority: <strong>LAN Direct</strong> &gt; <strong>Force Proxy</strong> &gt; <strong>Force Direct</strong> &gt; <strong>geosite CN list (Bloom filter, 0.01% FP)</strong> &gt; <strong>Default Proxy</strong>.",
     forceProxyTitle: "Force Proxy (force_proxy)",
     forceDirectTitle: "Force Direct (force_direct)",
-    empty: "None",
+    empty: "No rules yet",
     btnDirect: "Direct",
     btnProxy: "Proxy",
-    fwTitle: "Physical NIC UDP Firewall Rules (WebRTC / QUIC Leak Block)",
+    fwTitle: "Physical NIC UDP Firewall Rules",
     adminChecking: "Checking privileges...",
     adminYes: "Admin (No UAC)",
     adminNo: "Standard (UAC Prompt)",
     refreshProc: "Refresh Processes",
     refreshRules: "Refresh Rules",
-    fwHint: "Works with any app (Chrome, Edge, desktop clients, etc.). Blocks outbound UDP only on selected <strong>physical NICs</strong> without affecting <strong>TUN virtual adapters</strong>. Rules use the <code>V2Helper_NoPhysUDP_</code> prefix for clean toggle or removal.",
+    fwHint: "Works with any app (Chrome, Edge, desktop clients, etc.). Blocks outbound UDP only on selected <strong>physical NICs</strong> (blocks WebRTC / QUIC leaks) without affecting <strong>TUN virtual adapters</strong>. Rules use the <code>V2Helper_NoPhysUDP_</code> prefix.",
     loadingNics: "Loading physical NICs...",
     noPhysNics: "No connected physical NICs detected",
     targetNics: "Target physical NICs:",
@@ -392,6 +678,7 @@ let lang = (() => {
 let statusData = {};
 let cfgData = null;
 let rulesData = { force_proxy: [], force_direct: [], china_count: 0 };
+let recentRules = [];
 let fwData = null;
 let procState = "loading";
 let procList = [];
@@ -400,6 +687,8 @@ let selectedNics = new Set();
 let hostMap = new Map();
 let isSavingCfg = false;
 let isAddingFw = false;
+let lastNicKey = "";
+let firewallInitialized = false;
 
 const MULTI_TLD = new Set(["com.cn","net.cn","org.cn","gov.cn","co.jp","co.uk","com.hk","com.tw"]);
 
@@ -416,21 +705,85 @@ function escHtml(s) {
     .replace(/'/g, "&#39;");
 }
 
+function switchTab(tab) {
+  document.querySelectorAll(".nav-item").forEach(el => {
+    el.classList.toggle("active", el.dataset.tab === tab);
+  });
+  document.querySelectorAll(".view").forEach(el => {
+    el.classList.toggle("active", el.id === "view-" + tab);
+  });
+  if (tab === "rules") {
+    const manual = document.getElementById("manualInput");
+    const quick = document.getElementById("quickRuleInput");
+    if (manual && quick && !manual.value.trim() && quick.value.trim()) {
+      manual.value = quick.value.trim();
+    }
+  }
+}
+
+function recordRecentRule(listName, domain) {
+  if (!domain) return;
+  recentRules = recentRules.filter(x => x.domain !== domain);
+  recentRules.unshift({ list: listName, domain });
+  if (recentRules.length > 6) recentRules.length = 6;
+  renderRecentRules();
+}
+
+function renderRecentRules() {
+  const el = document.getElementById("recentRulesPreview");
+  const undoBtn = document.getElementById("undoRecentBtn");
+  if (undoBtn) undoBtn.disabled = recentRules.length === 0;
+  if (!el) return;
+  if (!recentRules.length) {
+    el.innerHTML = `<span class="meta">${escHtml(t("noRecentRules"))}</span>`;
+    return;
+  }
+  el.innerHTML = recentRules.map(item => {
+    const isProxy = item.list === "force_proxy";
+    const cls = isProxy ? "proxy" : "direct";
+    const tag = isProxy ? t("btnProxy") : t("btnDirect");
+    return `<span class="mini-chip ${cls}">${escHtml(item.domain)} · ${escHtml(tag)}</span>`;
+  }).join("");
+}
+
+async function addQuickRule(listName) {
+  const input = document.getElementById("quickRuleInput");
+  const msgEl = document.getElementById("quickRuleMsg");
+  const raw = input.value.trim();
+  if (!raw) return;
+  try {
+    const r = await fetch("/api/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ list: listName, domain: raw })
+    });
+    const d = await r.json();
+    if (d.ok) {
+      input.value = "";
+      msgEl.style.color = "var(--green)";
+      msgEl.textContent = (lang === "zh" ? "已生效: " : "Applied: ") + d.domain;
+      recordRecentRule(listName, d.domain);
+      await Promise.all([fetchRules(), fetchStatus()]);
+      setTimeout(() => { msgEl.textContent = ""; }, 2500);
+    } else {
+      msgEl.style.color = "var(--red)";
+      msgEl.textContent = d.domain || t("saveFail");
+    }
+  } catch (e) {
+    msgEl.style.color = "var(--red)";
+    msgEl.textContent = t("saveFail");
+  }
+}
+
 function applyI18n() {
   document.documentElement.lang = t("htmlLang");
   document.title = t("title");
   document.getElementById("langBtn").innerHTML =
     lang === "zh" ? `<span class="active">中</span> / EN` : `中 / <span class="active">EN</span>`;
 
-  document.querySelectorAll("[data-i18n]").forEach(el => {
-    el.textContent = t(el.dataset.i18n);
-  });
-  document.querySelectorAll("[data-i18n-html]").forEach(el => {
-    el.innerHTML = t(el.dataset.i18nHtml);
-  });
-  document.querySelectorAll("[data-i18n-placeholder]").forEach(el => {
-    el.placeholder = t(el.dataset.i18nPlaceholder);
-  });
+  document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
+  document.querySelectorAll("[data-i18n-html]").forEach(el => { el.innerHTML = t(el.dataset.i18nHtml); });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
 
   if (isSavingCfg) document.getElementById("saveCfgBtn").textContent = t("reloading");
   if (isAddingFw) document.getElementById("addFwBtn").textContent = t("processing");
@@ -438,6 +791,7 @@ function applyI18n() {
   renderConfig();
   renderStatus();
   renderRules();
+  renderRecentRules();
   renderLogs();
   renderProcesses();
   renderFirewall();
@@ -468,8 +822,9 @@ function renderConfig() {
   const okLog = cfgData.log_dir_exists ? t("found") : t("missing");
   const okGeo = cfgData.geosite_exists ? t("found") : t("missing");
   el.innerHTML =
-    `${escHtml(t("logDirLabel"))}: <code>${escHtml(cfgData.log_dir || t("notSet"))}</code> (${escHtml(okLog)})` +
-    ` &nbsp;|&nbsp; geosite.dat: <code>${escHtml(cfgData.geosite_path || t("notSet"))}</code> (${escHtml(okGeo)})`;
+    `${escHtml(t("logDirLabel"))}: <code>${escHtml(cfgData.log_dir || t("notSet"))}</code> (${escHtml(okLog)})<br>` +
+    `geosite.dat: <code>${escHtml(cfgData.geosite_path || t("notSet"))}</code> (${escHtml(okGeo)})`;
+  document.getElementById("cfgWarnDot").classList.toggle("show", !cfgData.log_dir_exists || !cfgData.geosite_exists);
 }
 
 async function fetchConfig() {
@@ -478,9 +833,6 @@ async function fetchConfig() {
     cfgData = await r.json();
     document.getElementById("v2DirInput").value = cfgData.v2rayn_dir || "";
     renderConfig();
-    if (!cfgData.log_dir_exists || !cfgData.geosite_exists) {
-      document.getElementById("cfgPanel").open = true;
-    }
   } catch (e) {}
 }
 
@@ -522,12 +874,14 @@ async function saveV2Dir() {
 
 function renderStatus() {
   const badge = document.getElementById("modeBadge");
+  const dot = document.getElementById("brandDot");
   const mode = statusData.mode;
   const logHint = document.getElementById("logHint");
 
   if (!mode) {
     badge.textContent = t("connecting");
     badge.className = "badge badge-PAC";
+    dot.className = "brand-dot";
     logHint.className = "hint hint-green";
     logHint.textContent = t("hintPAC");
     return;
@@ -536,12 +890,12 @@ function renderStatus() {
   const modeMap = { PAC: t("modePAC"), TUN: t("modeTUN"), PAUSED: t("modePAUSED") };
   badge.textContent = modeMap[mode] || mode;
   badge.className = "badge badge-" + mode;
+  dot.className = "brand-dot " + mode;
 
   document.getElementById("pacInfo").textContent =
-    `PAC v${statusData.pac_version} (${statusData.pac_size_kb ?? "-"} KB / 1024 KB) | ${statusData.pac_url}`;
+    `PAC v${statusData.pac_version} (${statusData.pac_size_kb ?? "-"} KB / 1024 KB)`;
   document.getElementById("nicInfo").textContent =
-    `${t("connectedNics")}: ${(statusData.connected_interfaces || []).join(", ") || t("none")}` +
-    (statusData.tun_interfaces?.length ? ` [TUN: ${statusData.tun_interfaces.join(", ")}]` : "");
+    `${t("connectedNics")}: ${(statusData.connected_interfaces || []).join(", ") || t("none")}`;
 
   const rawLogFile = statusData.log_file;
   const displayLog = (!rawLogFile || rawLogFile === "(未检测到日志)") ? t("noLog") : rawLogFile;
@@ -566,14 +920,29 @@ async function fetchStatus() {
     const r = await fetch("/api/status");
     statusData = await r.json();
     renderStatus();
+
+    const nicKey = [...(statusData.connected_interfaces || [])].sort().join("|");
+    if (!firewallInitialized || nicKey !== lastNicKey) {
+      lastNicKey = nicKey;
+      firewallInitialized = true;
+      await loadFirewall();
+    }
   } catch (e) {}
 }
 
 function renderRules() {
+  const fp = rulesData.force_proxy || [];
+  const fd = rulesData.force_direct || [];
+  document.getElementById("ruleCountPill").textContent = String(fp.length + fd.length);
   document.getElementById("cnCount").textContent =
     `${t("cnCountPrefix")}${rulesData.china_count}${t("cnCountSuffix")}`;
-  renderRuleChips("proxyRules", "force_proxy", rulesData.force_proxy || []);
-  renderRuleChips("directRules", "force_direct", rulesData.force_direct || []);
+  renderRuleChips("proxyRules", "force_proxy", fp);
+  renderRuleChips("directRules", "force_direct", fd);
+
+  const fpSet = new Set(fp);
+  const fdSet = new Set(fd);
+  recentRules = recentRules.filter(x => (x.list === "force_proxy" && fpSet.has(x.domain)) || (x.list === "force_direct" && fdSet.has(x.domain)));
+  renderRecentRules();
 }
 
 async function fetchRules() {
@@ -597,12 +966,36 @@ function renderRuleChips(elId, listName, items) {
 
 async function addRule(listName, domain) {
   if (!domain) return;
-  await fetch("/api/rules", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ list: listName, domain })
-  });
-  await Promise.all([fetchRules(), fetchStatus()]);
+  try {
+    const r = await fetch("/api/rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ list: listName, domain })
+    });
+    const d = await r.json();
+    if (!d.ok) {
+      alert(d.domain || t("saveFail"));
+      return;
+    }
+    recordRecentRule(listName, d.domain || domain);
+    await Promise.all([fetchRules(), fetchStatus()]);
+  } catch (e) {
+    alert(t("saveFail"));
+  }
+}
+
+async function undoRecentRule() {
+  const latest = recentRules[0];
+  if (!latest) return;
+  const btn = document.getElementById("undoRecentBtn");
+  if (btn) btn.disabled = true;
+  try {
+    await delRule(latest.list, latest.domain);
+    recentRules = recentRules.filter(x => !(x.list === latest.list && x.domain === latest.domain));
+    renderRecentRules();
+  } finally {
+    if (btn) btn.disabled = recentRules.length === 0;
+  }
 }
 
 async function delRule(listName, domain) {
@@ -632,7 +1025,7 @@ async function togglePause() {
 
 async function shutdownApp() {
   await fetch("/api/shutdown", { method: "POST", body: "{}" });
-  document.body.innerHTML = `<h3 style='padding:24px'>${escHtml(t("shutdownMsg"))}</h3>`;
+  document.body.innerHTML = `<div style='padding:32px;font-size:16px;'>${escHtml(t("shutdownMsg"))}</div>`;
 }
 
 function clearLogs() {
@@ -649,7 +1042,9 @@ function renderLogs() {
     .reverse()
     .filter(x => (!domainOnly || !isIP(x.host)) && (!kw || x.host.toLowerCase().includes(kw)));
 
-  el.innerHTML = rows.slice(0, 120).map(item => {
+  document.getElementById("logCountPill").textContent = String(rows.length);
+
+  el.innerHTML = rows.slice(0, 150).map(item => {
     const out = (item.outbound || "").toLowerCase();
     const outCls = out.includes("direct") ? "tag-direct" : out.includes("block") ? "tag-block" : "tag-proxy";
     const target = toTargetDomain(item.host);
@@ -707,6 +1102,17 @@ function onSelectProc() {
 function renderFirewall() {
   if (!fwData) return;
 
+  const notices = fwData.notices || [];
+  const banner = document.getElementById("fwNoticeBanner");
+  if (notices.length && banner) {
+    banner.style.display = "block";
+    banner.textContent = notices.join(" | ");
+    alert(notices.join("\n"));
+  }
+
+  const rules = fwData.rules || [];
+  document.getElementById("fwCountPill").textContent = String(rules.length);
+
   const adminBadge = document.getElementById("adminBadge");
   adminBadge.textContent = fwData.is_admin ? t("adminYes") : t("adminNo");
   adminBadge.className = fwData.is_admin ? "tag tag-direct" : "tag tag-warn";
@@ -730,9 +1136,8 @@ function renderFirewall() {
   }
 
   const fwList = document.getElementById("fwList");
-  const rules = fwData.rules || [];
   if (!rules.length) {
-    fwList.innerHTML = `<div class="meta" style="padding:8px 4px;">${escHtml(t("fwEmpty"))}</div>`;
+    fwList.innerHTML = `<div class="meta" style="padding:12px 6px;">${escHtml(t("fwEmpty"))}</div>`;
     return;
   }
 
@@ -745,7 +1150,7 @@ function renderFirewall() {
       <div class="row">
         ${statusTag}
         <span class="tag">${escHtml(ifText)}</span>
-        <span class="host" title="${escHtml(rule.name)}">${escHtml(rule.program || rule.name)}</span>
+        <span class="host" title="${escHtml(rule.program || rule.name)}">${escHtml(rule.program || rule.name)}</span>
         <button class="${rule.enabled ? "btn-warn" : "btn-direct"}" data-action="toggle-fw" data-name="${escHtml(rule.name)}" data-enabled="${rule.enabled ? "0" : "1"}">
           ${escHtml(rule.enabled ? t("fwDisable") : t("fwEnable"))}
         </button>
@@ -808,7 +1213,6 @@ async function delFwRule(name) {
   await loadFirewall();
 }
 
-// 事件委托，安全处理任意域名与 Windows 路径
 document.getElementById("logList").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-action='rule']");
   if (btn) addRule(btn.dataset.list, btn.dataset.domain);
@@ -859,7 +1263,6 @@ applyI18n();
 fetchConfig();
 fetchStatus();
 fetchRules();
-loadFirewall();
 loadProcesses();
 connectSSE();
 setInterval(fetchStatus, 2000);

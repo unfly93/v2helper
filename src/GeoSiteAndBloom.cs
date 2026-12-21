@@ -18,14 +18,18 @@ public static class GeoSiteAndBloom
         }
     }
 
-    private static int SkipField(byte[] buf, int pos, int wireType) => wireType switch
+    private static int SkipField(byte[] buf, int pos, int wireType)
     {
-        0 => ReadVarint(buf, pos).Pos,
-        1 => pos + 8,
-        2 => (int)ReadVarint(buf, pos).Value + ReadVarint(buf, pos).Pos,
-        5 => pos + 4,
-        _ => throw new InvalidDataException($"Unsupported wire type: {wireType}")
-    };
+        if (wireType == 0) return ReadVarint(buf, pos).Pos;
+        if (wireType == 1) return pos + 8;
+        if (wireType == 2)
+        {
+            var (len, nextPos) = ReadVarint(buf, pos);
+            return nextPos + (int)len;
+        }
+        if (wireType == 5) return pos + 4;
+        throw new InvalidDataException($"Unsupported wire type: {wireType}");
+    }
 
     private static (int Type, string Value) ParseDomainMsg(byte[] buf, int start, int end)
     {
