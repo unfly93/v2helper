@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>v2helper 控制台</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8;
+    --green: #22c55e; --blue: #38bdf8; --amber: #f59e0b; --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px; background: var(--bg); color: var(--text);
+    font-family: "Segoe UI", system-ui, sans-serif; font-size: 14px;
+  }
+  .top {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px 16px; margin-bottom: 12px;
+  }
+  .badge {
+    padding: 4px 10px; border-radius: 999px; font-weight: 600; font-size: 13px;
+  }
+  .badge-PAC { background: rgba(34,197,94,.18); color: var(--green); }
+  .badge-TUN { background: rgba(56,189,248,.18); color: var(--blue); }
+  .badge-PAUSED { background: rgba(245,158,11,.18); color: var(--amber); }
+  .meta { color: var(--muted); font-size: 12px; }
+  .spacer { flex: 1; }
+  button {
+    cursor: pointer; border: 1px solid var(--border); background: #0f172a;
+    color: var(--text); padding: 6px 12px; border-radius: 6px; font-size: 12px;
+  }
+  button:hover { border-color: var(--blue); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-proxy { border-color: rgba(56,189,248,.5); color: var(--blue); }
+  .btn-direct { border-color: rgba(34,197,94,.5); color: var(--green); }
+  .btn-warn { border-color: rgba(245,158,11,.5); color: var(--amber); }
+  .btn-danger { border-color: rgba(239,68,68,.5); color: var(--red); }
+
+  details.guide {
+    background: rgba(30, 41, 59, 0.7); border: 1px solid var(--border);
+    border-radius: 10px; padding: 8px 14px; margin-bottom: 12px; font-size: 12.5px;
+  }
+  details.guide summary {
+    cursor: pointer; color: var(--blue); font-weight: 600; user-select: none;
+  }
+  details.guide ul {
+    margin: 8px 0 4px 0; padding-left: 18px; color: var(--muted); line-height: 1.65;
+  }
+  details.guide strong { color: var(--text); }
+  details.guide code {
+    background: #0f172a; padding: 1px 5px; border-radius: 4px;
+    color: var(--text); font-family: Consolas, monospace; font-size: 12px;
+  }
+
+  .hint {
+    background: rgba(15, 23, 42, 0.6); border-left: 3px solid var(--border);
+    padding: 6px 10px; border-radius: 4px; margin-bottom: 10px;
+    color: var(--muted); font-size: 12px; line-height: 1.5;
+  }
+  .hint-blue { border-left-color: var(--blue); }
+  .hint-green { border-left-color: var(--green); }
+  .hint-amber { border-left-color: var(--amber); }
+
+  .bar { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
+  input[type="text"], select {
+    background: var(--card); border: 1px solid var(--border);
+    color: var(--text); padding: 8px 12px; border-radius: 8px; outline: none;
+  }
+  input[type="text"] { flex: 1; min-width: 200px; }
+  input[type="text"]:focus, select:focus { border-color: var(--blue); }
+
+  .grid {
+    display: grid; grid-template-columns: 1.6fr 1fr; gap: 14px; margin-bottom: 14px;
+  }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px; display: flex; flex-direction: column;
+  }
+  .panel-fixed { max-height: 480px; }
+  .panel-head {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px;
+    font-weight: 600;
+  }
+  .list { overflow-y: auto; flex: 1; }
+  .row {
+    display: flex; align-items: center; gap: 8px; padding: 7px 6px;
+    border-bottom: 1px solid rgba(51,65,85,.6); font-size: 13px;
+  }
+  .row:hover { background: rgba(255,255,255,.03); }
+  .host { flex: 1; font-family: Consolas, monospace; word-break: break-all; }
+  .tag {
+    font-size: 11px; padding: 2px 6px; border-radius: 4px;
+    background: rgba(148,163,184,.15); color: var(--muted); white-space: nowrap;
+  }
+  .tag-proxy { color: var(--blue); background: rgba(56,189,248,.12); }
+  .tag-direct { color: var(--green); background: rgba(34,197,94,.12); }
+  .tag-block { color: var(--red); background: rgba(239,68,68,.12); }
+  .tag-warn { color: var(--amber); background: rgba(245,158,11,.15); }
+  .rule-section { margin-bottom: 12px; }
+  .rule-title { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .chip-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: #0f172a; border: 1px solid var(--border);
+    padding: 4px 8px; border-radius: 6px; font-family: Consolas, monospace; font-size: 12px;
+  }
+  .chip span.del { cursor: pointer; color: var(--red); font-weight: bold; }
+  .nic-checks { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+</style>
+</head>
+<body>
+
+<div class="top">
+  <span id="modeBadge" class="badge badge-PAC">连接中...</span>
+  <div>
+    <div id="pacInfo" class="meta">PAC v-</div>
+    <div id="nicInfo" class="meta">已连网卡: -</div>
+  </div>
+  <div class="spacer"></div>
+  <span id="logFile" class="meta">日志: -</span>
+  <button id="togglePauseBtn" onclick="togglePause()">暂停 PAC</button>
+  <button class="btn-danger" onclick="shutdownApp()">安全退出</button>
+</div>
+
+<details class="guide">
+  <summary>使用说明与 v2rayN 前置检查（点击展开）</summary>
+  <ul>
+    <li><strong>v2rayN 系统代理设置</strong>：请保持为 <code>不改变系统代理</code>，将系统 PAC 控制权完全交给本工具，避免切节点时覆盖注册表。</li>
+    <li><strong>模式自动联动</strong>：日常关闭 TUN 时由本工具提供本地 PAC 分流；开启 v2rayN 的 TUN 模式时，本工具会自动清空系统 PAC 退让，避免双重代理。</li>
+    <li><strong>浏览器扩展</strong>：ZeroOmega 等代理扩展建议禁用或切为「系统代理」；配置好下方物理网卡 UDP 防火墙后，也可停用 WebRTC 限制扩展。</li>
+    <li><strong>TUN 实时域名调试</strong>：需在 v2rayN 中将 Core 日志等级设为 <code>info</code>，并在 TUN 设置中开启「流量探测 (Sniffing)」，即可自动从 <code>Verror_*.txt</code> 读取嗅探域名。</li>
+    <li><strong>安全退出</strong>：关闭工具时请点击右上角「安全退出」，会自动清理 Windows 系统 PAC 注册表残留。</li>
+  </ul>
+</details>
+
+<div class="bar">
+  <input id="manualInput" type="text" placeholder="粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名..." />
+  <button class="btn-proxy" onclick="addManual('force_proxy')">+ 强制代理</button>
+  <button class="btn-direct" onclick="addManual('force_direct')">+ 强制直连</button>
+</div>
+
+<div class="grid">
+  <div class="panel panel-fixed">
+    <div class="panel-head">
+      <span>实时 Xray 域名流</span>
+      <input id="filterInput" type="text" placeholder="过滤域名..." style="max-width:180px;padding:4px 8px;font-size:12px;" oninput="renderLogs()" />
+      <label class="meta" style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+        <input id="rootMode" type="checkbox" checked /> 一键加根域名
+      </label>
+      <label class="meta" style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+        <input id="domainOnly" type="checkbox" checked onchange="renderLogs()" /> 仅看域名
+      </label>
+      <div class="spacer"></div>
+      <button onclick="clearLogs()">清屏</button>
+    </div>
+    <div id="logHint" class="hint hint-green">
+      PAC 模式：仅显示经过 Xray 的域名（国内直连站不经过 Xray 故不显示）；若国内站误走代理，点「直连」秒生效。
+    </div>
+    <div id="logList" class="list"></div>
+  </div>
+
+  <div class="panel panel-fixed">
+    <div class="panel-head">
+      <span>自定义分流规则</span>
+      <div class="spacer"></div>
+      <span id="cnCount" class="meta">大陆白名单: -</span>
+    </div>
+    <div class="hint">
+      PAC 匹配优先级：<strong>局域网直连</strong> &gt; <strong>强制代理</strong> &gt; <strong>强制直连</strong> &gt; <strong>geosite 大陆白名单（布隆过滤器，0.01% 误判）</strong> &gt; <strong>默认走代理</strong>。外网若偶发被误判直连，手动加「强制代理」即可永久覆盖。
+    </div>
+    <div class="list">
+      <div class="rule-section">
+        <div class="rule-title">强制代理 (force_proxy)</div>
+        <div id="proxyRules" class="chip-wrap"></div>
+      </div>
+      <div class="rule-section">
+        <div class="rule-title">强制直连 (force_direct)</div>
+        <div id="directRules" class="chip-wrap"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 物理网卡 UDP 防火墙防漏面板 -->
+<div class="panel">
+  <div class="panel-head">
+    <span>物理网卡 UDP 防火墙规则（防 WebRTC / QUIC 泄露）</span>
+    <span id="adminBadge" class="tag">检测权限中...</span>
+    <div class="spacer"></div>
+    <button onclick="loadProcesses()">刷新运行中进程</button>
+    <button onclick="loadFirewall()">刷新规则</button>
+  </div>
+
+  <div class="hint hint-amber">
+    支持任意程序（Chrome、Edge、Gemini 桌面端、Telegram 等）。规则仅拦截所选<strong>物理网卡</strong>的出站 UDP，<strong>不影响 TUN 虚拟网卡</strong>；所有规则均带 <code>V2Helper_NoPhysUDP_</code> 前缀，可随时一键停用或删除，不污染系统原有规则。
+  </div>
+
+  <div id="physNicBox" class="nic-checks meta">物理网卡加载中...</div>
+
+  <div class="bar" style="margin-bottom:10px;">
+    <select id="procSelect" style="max-width:260px;" onchange="onSelectProc()">
+      <option value="">-- 从运行中进程选择 --</option>
+    </select>
+    <input id="progPathInput" type="text" placeholder="或直接粘贴任意程序完整路径（如 C:\...\app.exe）" />
+    <button id="addFwBtn" class="btn-danger" onclick="addFirewallRule()">+ 拦截物理网卡 UDP</button>
+  </div>
+
+  <div id="fwList" class="list"></div>
+</div>
+
+<script>
+let statusData = {};
+let hostMap = new Map();
+
+const MULTI_TLD = new Set(["com.cn","net.cn","org.cn","gov.cn","co.jp","co.uk","com.hk","com.tw"]);
+
+function toTargetDomain(host) {
+  const useRoot = document.getElementById("rootMode").checked;
+  if (!useRoot || /^\d+(\.\d+){3}$/.test(host)) return host;
+  const parts = host.toLowerCase().split(".");
+  if (parts.length <= 2) return host;
+  const last2 = parts.slice(-2).join(".");
+  if (MULTI_TLD.has(last2) && parts.length >= 3) return parts.slice(-3).join(".");
+  return last2;
+}
+
+async function fetchStatus() {
+  try {
+    const r = await fetch("/api/status");
+    statusData = await r.json();
+    const badge = document.getElementById("modeBadge");
+    const map = { PAC: "PAC 分流中", TUN: "TUN 已接管 (自动退让)", PAUSED: "已暂停 (系统直连)" };
+    badge.textContent = map[statusData.mode] || statusData.mode;
+    badge.className = "badge badge-" + statusData.mode;
+
+    document.getElementById("pacInfo").textContent =
+      `PAC v${statusData.pac_version} (${statusData.pac_size_kb ?? "-"} KB / 1024 KB) | ${statusData.pac_url}`;
+    document.getElementById("nicInfo").textContent =
+      `已连网卡: ${(statusData.connected_interfaces || []).join(", ") || "无"}` +
+      (statusData.tun_interfaces?.length ? ` [TUN: ${statusData.tun_interfaces.join(", ")}]` : "");
+    document.getElementById("logFile").textContent = `日志: ${statusData.log_file}`;
+    document.getElementById("togglePauseBtn").textContent =
+      statusData.manual_paused ? "恢复自动" : "暂停 PAC";
+
+    const logHint = document.getElementById("logHint");
+    if (statusData.mode === "TUN") {
+      logHint.className = "hint hint-blue";
+      logHint.textContent = "TUN 模式：正在读取 Verror 嗅探路由日志（同时显示国内外域名，方便给 v2rayN 调路由）；点「直连/代理」会同步存入 PAC 规则供关 TUN 后使用。";
+    } else if (statusData.mode === "PAUSED") {
+      logHint.className = "hint hint-amber";
+      logHint.textContent = "已暂停：系统 PAC 已清空（全直连），点击右上角「恢复自动」重新接管。";
+    } else {
+      logHint.className = "hint hint-green";
+      logHint.textContent = "PAC 模式：仅显示经过 Xray 的域名（国内直连站不经过 Xray 故不显示）；若国内站误走代理，点「直连」秒生效。";
+    }
+  } catch (e) {}
+}
+
+async function fetchRules() {
+  const r = await fetch("/api/rules");
+  const d = await r.json();
+  document.getElementById("cnCount").textContent = `大陆白名单: ${d.china_count} 条`;
+  renderRuleChips("proxyRules", "force_proxy", d.force_proxy);
+  renderRuleChips("directRules", "force_direct", d.force_direct);
+}
+
+function renderRuleChips(elId, listName, items) {
+  const el = document.getElementById(elId);
+  if (!items.length) {
+    el.innerHTML = `<span class="meta">暂无</span>`;
+    return;
+  }
+  el.innerHTML = items.map(dom =>
+    `<span class="chip">${dom}<span class="del" onclick="delRule('${listName}','${dom}')">×</span></span>`
+  ).join("");
+}
+
+async function addRule(listName, domain) {
+  if (!domain) return;
+  await fetch("/api/rules", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ list: listName, domain })
+  });
+  await Promise.all([fetchRules(), fetchStatus()]);
+}
+
+async function delRule(listName, domain) {
+  await fetch("/api/rules", {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ list: listName, domain })
+  });
+  await Promise.all([fetchRules(), fetchStatus()]);
+}
+
+function addManual(listName) {
+  const input = document.getElementById("manualInput");
+  if (!input.value.trim()) return;
+  addRule(listName, input.value.trim());
+  input.value = "";
+}
+
+async function togglePause() {
+  await fetch("/api/mode", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paused: !statusData.manual_paused })
+  });
+  fetchStatus();
+}
+
+async function shutdownApp() {
+  await fetch("/api/shutdown", { method: "POST", body: "{}" });
+  document.body.innerHTML = "<h3 style='padding:24px'>v2helper 已安全退出并清理系统 PAC。</h3>";
+}
+
+function clearLogs() {
+  hostMap.clear();
+  renderLogs();
+}
+
+function renderLogs() {
+  const kw = document.getElementById("filterInput").value.trim().toLowerCase();
+  const domainOnly = document.getElementById("domainOnly").checked;
+  const isIP = (h) => /^\d+(\.\d+){3}$/.test(h) || h.includes(":");
+  const el = document.getElementById("logList");
+  const rows = Array.from(hostMap.values())
+    .reverse()
+    .filter(x => (!domainOnly || !isIP(x.host)) && (!kw || x.host.toLowerCase().includes(kw)));
+
+  el.innerHTML = rows.slice(0, 120).map(item => {
+    const out = (item.outbound || "").toLowerCase();
+    const outCls = out.includes("direct") ? "tag-direct" : out.includes("block") ? "tag-block" : "tag-proxy";
+    const target = toTargetDomain(item.host);
+    return `
+      <div class="row">
+        <span class="meta">${item.time}</span>
+        <span class="tag">${item.proto}</span>
+        <span class="tag ${outCls}">${item.outbound || "?"}</span>
+        <span class="host" title="${item.host}:${item.port}">${item.host}</span>
+        <button class="btn-direct" onclick="addRule('force_direct','${target}')">直连</button>
+        <button class="btn-proxy" onclick="addRule('force_proxy','${target}')">代理</button>
+      </div>
+    `;
+  }).join("");
+}
+
+// ---------------- 防火墙面板逻辑 ----------------
+
+async function loadProcesses() {
+  const sel = document.getElementById("procSelect");
+  sel.innerHTML = `<option value="">加载进程中...</option>`;
+  try {
+    const r = await fetch("/api/processes");
+    const d = await r.json();
+    const opts = [`<option value="">-- 从运行中进程选择 (${d.processes.length}) --</option>`];
+    for (const p of d.processes) {
+      const safePath = p.path.replace(/"/g, "&quot;");
+      opts.push(`<option value="${safePath}">${p.name}.exe</option>`);
+    }
+    sel.innerHTML = opts.join("");
+  } catch (e) {
+    sel.innerHTML = `<option value="">加载失败</option>`;
+  }
+}
+
+function onSelectProc() {
+  const val = document.getElementById("procSelect").value;
+  if (val) document.getElementById("progPathInput").value = val;
+}
+
+async function loadFirewall() {
+  try {
+    const r = await fetch("/api/firewall");
+    const d = await r.json();
+
+    const adminBadge = document.getElementById("adminBadge");
+    adminBadge.textContent = d.is_admin ? "管理员权限（免 UAC）" : "普通权限（修改时弹 UAC）";
+    adminBadge.className = d.is_admin ? "tag tag-direct" : "tag tag-warn";
+
+    const nicBox = document.getElementById("physNicBox");
+    if (!d.physical_interfaces.length) {
+      nicBox.innerHTML = `<span class="meta">未检测到已连接的物理网卡</span>`;
+    } else {
+      nicBox.innerHTML = `<span>作用物理网卡：</span>` + d.physical_interfaces.map(nic =>
+        `<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:var(--text);">
+          <input type="checkbox" class="phys-nic-cb" value="${nic}" checked /> ${nic}
+        </label>`
+      ).join("");
+    }
+
+    const fwList = document.getElementById("fwList");
+    if (!d.rules.length) {
+      fwList.innerHTML = `<div class="meta" style="padding:8px 4px;">暂无防漏规则。选择任意程序并点击「+ 拦截物理网卡 UDP」即可添加。</div>`;
+      return;
+    }
+
+    fwList.innerHTML = d.rules.map(rule => {
+      const statusTag = rule.enabled
+        ? `<span class="tag tag-block">拦截中</span>`
+        : `<span class="tag">已停用</span>`;
+      const ifText = (rule.interfaces || []).join(", ") || "Any";
+      const safeName = rule.name.replace(/'/g, "\\'");
+      return `
+        <div class="row">
+          ${statusTag}
+          <span class="tag">${ifText}</span>
+          <span class="host" title="${rule.name}">${rule.program || rule.name}</span>
+          <button class="${rule.enabled ? 'btn-warn' : 'btn-direct'}" onclick="toggleFwRule('${safeName}', ${!rule.enabled})">
+            ${rule.enabled ? "停用" : "启用"}
+          </button>
+          <button class="btn-danger" onclick="delFwRule('${safeName}')">删除</button>
+        </div>
+      `;
+    }).join("");
+  } catch (e) {}
+}
+
+async function addFirewallRule() {
+  const prog = document.getElementById("progPathInput").value.trim();
+  const nics = Array.from(document.querySelectorAll(".phys-nic-cb:checked")).map(cb => cb.value);
+  if (!prog) return alert("请先选择进程或粘贴 .exe 完整路径");
+  if (!nics.length) return alert("请至少勾选一个物理网卡");
+
+  const btn = document.getElementById("addFwBtn");
+  btn.disabled = true;
+  btn.textContent = "处理中...";
+  try {
+    const r = await fetch("/api/firewall", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ program: prog, interfaces: nics })
+    });
+    const d = await r.json();
+    if (!d.ok) alert(d.message || "添加失败");
+    else document.getElementById("progPathInput").value = "";
+    await loadFirewall();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "+ 拦截物理网卡 UDP";
+  }
+}
+
+async function toggleFwRule(name, enabled) {
+  await fetch("/api/firewall", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, enabled })
+  });
+  await loadFirewall();
+}
+
+async function delFwRule(name) {
+  await fetch("/api/firewall", {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name })
+  });
+  await loadFirewall();
+}
+
+function connectSSE() {
+  const es = new EventSource("/api/logs/stream");
+  es.onmessage = (e) => {
+    const item = JSON.parse(e.data);
+    hostMap.delete(item.host);
+    hostMap.set(item.host, item);
+    if (hostMap.size > 300) {
+      const firstKey = hostMap.keys().next().value;
+      hostMap.delete(firstKey);
+    }
+    renderLogs();
+  };
+  es.onerror = () => {
+    es.close();
+    setTimeout(connectSSE, 2000);
+  };
+}
+
+fetchStatus();
+fetchRules();
+loadFirewall();
+loadProcesses();
+connectSSE();
+setInterval(fetchStatus, 2000);
+</script>
+</body>
+</html>

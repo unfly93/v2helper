@@ -1,0 +1,1003 @@
+import atexit
+import base64
+import ctypes
+import glob
+import hashlib
+import json
+import math
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+import winreg
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pystray
+from PIL import Image, ImageDraw
+
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.json"
+RULES_PATH = BASE_DIR / "rules.json"
+CHINA_PATH = BASE_DIR / "china_domains.txt"
+UI_INDEX_PATH = BASE_DIR / "ui" / "index.html"
+FW_PREFIX = "V2Helper_NoPhysUDP_"
+MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB 自动截断阈值
+
+DEFAULT_CONFIG = {
+    "log_dir": r"D:\unfly\v2rayN\guiLogs",
+    "log_prefix": "Vaccess_",
+    "geosite_path": r"D:\unfly\v2rayN\bin\geosite.dat",
+    "geosite_tags": ["CN", "APPLE-CN"],
+    "proxy_host": "127.0.0.1",
+    "proxy_port": 10808,
+    "listen_host": "127.0.0.1",
+    "listen_port": 18080,
+    "tun_keywords": ["tun", "wintun", "sing", "v2ray", "xray", "utun"],
+    "open_browser_on_start": False,
+}
+
+DEFAULT_CHINA_DOMAINS = [
+    "cn", "baidu.com", "qq.com", "taobao.com", "jd.com", "bilibili.com",
+    "zhihu.com", "douyin.com", "163.com", "sina.com.cn", "weibo.com",
+]
+
+LOG_PATTERN = re.compile(
+    r"(?P<time>\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+"
+    r".*?accepted\s+(?:(?P<proto>tcp|udp|https?):)?(?://)?(?P<host>\[[0-9a-fA-F:]+\]|[a-zA-Z0-9\.\-]+)(?::(?P<port>\d+))?(?:/\S*)?"
+    r"(?:\s+\[(?P<inbound>[^\]]+?)\s*(?:->|>>)\s*(?P<outbound>[^\]]+)\])?",
+    re.IGNORECASE,
+)
+
+ERROR_LOG_PATTERN = re.compile(
+    r"(?P<time>\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+.*?"
+    r"(?:taking detour \[(?P<outbound>[^\]]+)\]|(?P<default>default route))\s+for\s+"
+    r"\[(?P<proto>tcp|udp):(?P<host>\[[0-9a-fA-F:]+\]|[a-zA-Z0-9\.\-]+):(?P<port>\d+)\]",
+    re.IGNORECASE,
+)
+
+
+# ---------------- 纯 Python 解析 geosite.dat (Protobuf) ----------------
+
+def _read_varint(buf: bytes, pos: int):
+    result = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+
+
+def _skip_field(buf: bytes, pos: int, wire_type: int):
+    if wire_type == 0:
+        _, pos = _read_varint(buf, pos)
+    elif wire_type == 1:
+        pos += 8
+    elif wire_type == 2:
+        length, pos = _read_varint(buf, pos)
+        pos += length
+    elif wire_type == 5:
+        pos += 4
+    else:
+        raise ValueError(f"Unsupported wire type: {wire_type}")
+    return pos
+
+
+def _parse_domain_msg(buf: bytes, start: int, end: int):
+    d_type = 0
+    value = ""
+    pos = start
+    while pos < end:
+        tag, pos = _read_varint(buf, pos)
+        field_num, wire_type = tag >> 3, tag & 7
+        if field_num == 1 and wire_type == 0:
+            d_type, pos = _read_varint(buf, pos)
+        elif field_num == 2 and wire_type == 2:
+            length, pos = _read_varint(buf, pos)
+            value = buf[pos:pos + length].decode("utf-8", errors="ignore").strip().lower()
+            pos += length
+        else:
+            pos = _skip_field(buf, pos, wire_type)
+    return d_type, value
+
+
+def parse_geosite_dat(dat_path: str, target_tags: list[str]):
+    data = Path(dat_path).read_bytes()
+    targets = {t.upper() for t in target_tags}
+    suffix_raw = set()
+    full_raw = set()
+
+    pos, total = 0, len(data)
+    while pos < total:
+        tag, pos = _read_varint(data, pos)
+        field_num, wire_type = tag >> 3, tag & 7
+        if field_num == 1 and wire_type == 2:
+            entry_len, pos = _read_varint(data, pos)
+            entry_end = pos + entry_len
+
+            e_pos = pos
+            country_code = ""
+            domain_spans = []
+            while e_pos < entry_end:
+                e_tag, e_pos = _read_varint(data, e_pos)
+                e_field, e_wire = e_tag >> 3, e_tag & 7
+                if e_field == 1 and e_wire == 2:
+                    s_len, e_pos = _read_varint(data, e_pos)
+                    country_code = data[e_pos:e_pos + s_len].decode("utf-8", errors="ignore").upper()
+                    e_pos += s_len
+                elif e_field == 2 and e_wire == 2:
+                    d_len, e_pos = _read_varint(data, e_pos)
+                    domain_spans.append((e_pos, e_pos + d_len))
+                    e_pos += d_len
+                else:
+                    e_pos = _skip_field(data, e_pos, e_wire)
+
+            if country_code in targets:
+                for d_start, d_end in domain_spans:
+                    d_type, val = _parse_domain_msg(data, d_start, d_end)
+                    if not val:
+                        continue
+                    if d_type == 2:
+                        suffix_raw.add(val.lstrip("."))
+                    elif d_type == 3:
+                        full_raw.add(val.lstrip("."))
+
+            pos = entry_end
+        else:
+            pos = _skip_field(data, pos, wire_type)
+
+    dedup_suffix = set()
+    for dom in sorted(suffix_raw, key=lambda s: (s.count("."), len(s))):
+        parts = dom.split(".")
+        if any(".".join(parts[i:]) in dedup_suffix for i in range(1, len(parts))):
+            continue
+        dedup_suffix.add(dom)
+
+    dedup_full = set()
+    for dom in full_raw:
+        parts = dom.split(".")
+        if any(".".join(parts[i:]) in dedup_suffix for i in range(len(parts))):
+            continue
+        dedup_full.add(dom)
+
+    return sorted(dedup_suffix), sorted(dedup_full)
+
+
+def build_bloom_filter(suffix_list: list[str], full_list: list[str], fp_rate: float = 0.0001):
+    items = list(suffix_list) + ["=" + d for d in full_list]
+    n = max(len(items), 1)
+    m = max(64, int(math.ceil(-n * math.log(fp_rate) / (math.log(2) ** 2))))
+    k = max(1, min(16, int(round((m / n) * math.log(2)))))
+    bits = bytearray((m + 7) // 8)
+
+    for s in items:
+        h1 = 0x811c9dc5
+        h2 = 0x9e3779b1
+        for ch in s:
+            c = ord(ch)
+            h1 = ((h1 ^ c) * 0x01000193) & 0xffffffff
+            h2 = ((h2 ^ c) * 0x85ebca6b) & 0xffffffff
+        h2 ^= (h2 >> 16)
+        for i in range(k):
+            idx = ((h1 + i * h2) & 0xffffffff) % m
+            bits[idx >> 3] |= (1 << (idx & 7))
+
+    b64 = base64.b64encode(bytes(bits)).decode("ascii")
+    return m, k, b64
+
+
+def load_china_domains(cfg: dict):
+    geosite_path = cfg.get("geosite_path", "")
+    tags = cfg.get("geosite_tags", ["CN"])
+    if geosite_path and os.path.isfile(geosite_path):
+        try:
+            return parse_geosite_dat(geosite_path, tags)
+        except Exception:
+            pass
+
+    if not CHINA_PATH.exists():
+        CHINA_PATH.write_text("\n".join(DEFAULT_CHINA_DOMAINS) + "\n", encoding="utf-8")
+    china = [
+        line.strip().lower()
+        for line in CHINA_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    return china, []
+
+
+def load_or_init_files():
+    if not CONFIG_PATH.exists():
+        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2, ensure_ascii=False), encoding="utf-8")
+    cfg = {**DEFAULT_CONFIG, **json.loads(CONFIG_PATH.read_text(encoding="utf-8"))}
+
+    if not RULES_PATH.exists():
+        RULES_PATH.write_text(
+            json.dumps({"force_proxy": [], "force_direct": []}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    rules = json.loads(RULES_PATH.read_text(encoding="utf-8"))
+    rules.setdefault("force_proxy", [])
+    rules.setdefault("force_direct", [])
+
+    china_suffix, china_full = load_china_domains(cfg)
+    return cfg, rules, china_suffix, china_full
+
+
+def normalize_domain(raw: str) -> str:
+    s = raw.strip().lower()
+    if not s:
+        return ""
+    if "://" in s:
+        s = urllib.parse.urlparse(s).hostname or ""
+    else:
+        s = s.split("/")[0].split(":")[0]
+    return s.strip(".")
+
+
+# ---------------- Windows 系统代理、网卡检测 & 防火墙管理 ----------------
+
+REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+
+
+def is_admin() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _refresh_wininet():
+    wininet = ctypes.windll.wininet
+    wininet.InternetSetOptionW(0, 39, 0, 0)
+    wininet.InternetSetOptionW(0, 37, 0, 0)
+
+
+def set_system_pac(pac_url: str):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+        winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, pac_url)
+    _refresh_wininet()
+
+
+def clear_system_pac():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            try:
+                winreg.DeleteValue(key, "AutoConfigURL")
+            except FileNotFoundError:
+                pass
+        _refresh_wininet()
+    except OSError:
+        pass
+
+
+def get_connected_interfaces():
+    try:
+        out = subprocess.check_output(
+            ["netsh", "interface", "show", "interface"],
+            creationflags=0x08000000,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        try:
+            text = out.decode("mbcs")
+        except UnicodeDecodeError:
+            text = out.decode("utf-8", errors="ignore")
+    except Exception:
+        return []
+
+    connected = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("-"):
+            continue
+        if ("已连接" in line) or ("Connected" in line):
+            parts = line.split(None, 3)
+            if len(parts) >= 4:
+                connected.append(parts[3].strip())
+    return connected
+
+
+def _run_ps(script: str, require_admin: bool = False, timeout: int = 20):
+    wrapped = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\n" + script
+    encoded = base64.b64encode(wrapped.encode("utf-16le")).decode("ascii")
+
+    if require_admin and not is_admin():
+        elevate_cmd = (
+            f"Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden "
+            f"-ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{encoded}'"
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-Command", elevate_cmd],
+            creationflags=0x08000000,
+            timeout=timeout,
+            check=True,
+        )
+        return ""
+
+    out = subprocess.check_output(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+        creationflags=0x08000000,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+    )
+    return out.decode("utf-8", errors="ignore").strip()
+
+
+def _ps_quote(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
+def list_running_processes():
+    ps = (
+        "Get-Process | Where-Object { $_.Path } | "
+        "Select-Object @{n='name';e={$_.ProcessName}}, @{n='path';e={$_.Path}} | "
+        "Sort-Object path -Unique | ConvertTo-Json -Compress"
+    )
+    try:
+        raw = _run_ps(ps, require_admin=False, timeout=10)
+        if not raw:
+            return []
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        result = []
+        for item in data:
+            p = item.get("path", "")
+            low = p.lower()
+            if low.startswith(r"c:\windows\system32") or low.startswith(r"c:\windows\syswow64"):
+                continue
+            result.append({"name": item.get("name", ""), "path": p})
+        result.sort(key=lambda x: x["name"].lower())
+        return result
+    except Exception:
+        return []
+
+
+def list_firewall_rules():
+    ps = (
+        f"$rules = Get-NetFirewallRule -DisplayName '{FW_PREFIX}*' -ErrorAction SilentlyContinue; "
+        "if (-not $rules) { '[]'; exit } "
+        "$out = foreach ($r in $rules) { "
+        "  $app = ($r | Get-NetFirewallApplicationFilter).Program; "
+        "  $if = ($r | Get-NetFirewallInterfaceFilter).InterfaceAlias; "
+        "  [PSCustomObject]@{ "
+        "    name = $r.DisplayName; "
+        "    enabled = ($r.Enabled -eq 'True'); "
+        "    program = $app; "
+        "    interfaces = @($if) "
+        "  } "
+        "}; "
+        "$out | ConvertTo-Json -Compress"
+    )
+    try:
+        raw = _run_ps(ps, require_admin=False, timeout=10)
+        if not raw:
+            return []
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            data = [data]
+        return data
+    except Exception:
+        return []
+
+
+def add_firewall_rule(program_path: str, interfaces: list[str]):
+    prog = program_path.strip().strip('"').strip("'")
+    if not prog or not prog.lower().endswith(".exe"):
+        return False, "请输入有效的 .exe 程序路径"
+    if not interfaces:
+        return False, "请至少选择一个物理网卡"
+
+    exe_name = os.path.splitext(os.path.basename(prog))[0]
+    short_hash = hashlib.md5(prog.lower().encode("utf-8")).hexdigest()[:6]
+    rule_name = f"{FW_PREFIX}{exe_name}_{short_hash}"
+
+    if_array = "@(" + ",".join(_ps_quote(i) for i in interfaces) + ")"
+    ps = (
+        f"Remove-NetFirewallRule -DisplayName {_ps_quote(rule_name)} -ErrorAction SilentlyContinue; "
+        f"New-NetFirewallRule -DisplayName {_ps_quote(rule_name)} "
+        f"-Direction Outbound -Action Block -Protocol UDP "
+        f"-Program {_ps_quote(prog)} -InterfaceAlias {if_array} -Profile Any | Out-Null"
+    )
+    try:
+        _run_ps(ps, require_admin=True, timeout=20)
+        return True, rule_name
+    except Exception as e:
+        return False, f"添加失败（可能取消了 UAC 授权）: {e}"
+
+
+def toggle_firewall_rule(rule_name: str, enabled: bool):
+    if not rule_name.startswith(FW_PREFIX):
+        return False, "仅允许操作本工具创建的规则"
+    val = "True" if enabled else "False"
+    ps = f"Set-NetFirewallRule -DisplayName {_ps_quote(rule_name)} -Enabled {val}"
+    try:
+        _run_ps(ps, require_admin=True, timeout=20)
+        return True, "ok"
+    except Exception as e:
+        return False, str(e)
+
+
+def delete_firewall_rule(rule_name: str):
+    if not rule_name.startswith(FW_PREFIX):
+        return False, "仅允许删除本工具创建的规则"
+    ps = f"Remove-NetFirewallRule -DisplayName {_ps_quote(rule_name)} -ErrorAction SilentlyContinue"
+    try:
+        _run_ps(ps, require_admin=True, timeout=20)
+        return True, "ok"
+    except Exception as e:
+        return False, str(e)
+
+
+# ---------------- 核心状态容器 ----------------
+
+class HelperState:
+    def __init__(self):
+        self.cfg, self.rules, self.china_suffix, self.china_full = load_or_init_files()
+        self.bf_m, self.bf_k, self.bf_b64 = build_bloom_filter(self.china_suffix, self.china_full)
+        self.lock = threading.RLock()
+        self.pac_version = 1
+        self.pac_script = ""
+        self.pac_size_kb = 0.0
+        self.manual_paused = False
+        self.tun_active = False
+        self.tun_interfaces = []
+        self.connected_interfaces = []
+        self.current_mode = "INIT"
+        self.current_log_file = ""
+        self.logs = deque(maxlen=500)
+        self.subscribers = set()
+        self.stop_event = threading.Event()
+        self.rebuild_pac(apply_registry=False)
+
+    def pac_url(self):
+        return f"http://{self.cfg['listen_host']}:{self.cfg['listen_port']}/proxy.pac?v={self.pac_version}"
+
+    def ui_url(self):
+        return f"http://{self.cfg['listen_host']}:{self.cfg['listen_port']}/"
+
+    def physical_interfaces(self):
+        with self.lock:
+            tuns = set(self.tun_interfaces)
+            return [i for i in self.connected_interfaces if i not in tuns]
+
+    def rebuild_pac(self, apply_registry=True):
+        with self.lock:
+            self.pac_version += 1
+            proxy_str = f"PROXY {self.cfg['proxy_host']}:{self.cfg['proxy_port']};"
+            fp = {d: 1 for d in self.rules["force_proxy"]}
+            fd = {d: 1 for d in self.rules["force_direct"]}
+
+            self.pac_script = (
+                f'var PROXY = "{proxy_str}";\n'
+                f"var FORCE_PROXY = {json.dumps(fp, separators=(',', ':'))};\n"
+                f"var FORCE_DIRECT = {json.dumps(fd, separators=(',', ':'))};\n"
+                f"var BF_M = {self.bf_m}, BF_K = {self.bf_k};\n"
+                f'var BF_B64 = "{self.bf_b64}";\n'
+                "var BF_BITS = (function(b64) {\n"
+                '  var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";\n'
+                "  var lut = new Uint8Array(128);\n"
+                "  for (var i = 0; i < 64; i++) lut[chars.charCodeAt(i)] = i;\n"
+                "  var len = b64.length;\n"
+                "  var pad = b64.charCodeAt(len - 1) === 61 ? (b64.charCodeAt(len - 2) === 61 ? 2 : 1) : 0;\n"
+                "  var out = new Uint8Array((len * 3 / 4) - pad);\n"
+                "  var p = 0;\n"
+                "  for (var i = 0; i < len; i += 4) {\n"
+                "    var n = (lut[b64.charCodeAt(i)] << 18) | (lut[b64.charCodeAt(i + 1)] << 12) | (lut[b64.charCodeAt(i + 2)] << 6) | lut[b64.charCodeAt(i + 3)];\n"
+                "    out[p++] = (n >> 16) & 255;\n"
+                "    if (p < out.length) out[p++] = (n >> 8) & 255;\n"
+                "    if (p < out.length) out[p++] = n & 255;\n"
+                "  }\n"
+                "  return out;\n"
+                "})(BF_B64);\n"
+                "var LAN_RE = /^(127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[0-1])\\.|169\\.254\\.)/;\n"
+                "function bfHas(s) {\n"
+                "  var h1 = 0x811c9dc5, h2 = 0x9e3779b1;\n"
+                "  for (var i = 0; i < s.length; i++) {\n"
+                "    var c = s.charCodeAt(i);\n"
+                "    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;\n"
+                "    h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;\n"
+                "  }\n"
+                "  h2 = (h2 ^ (h2 >>> 16)) >>> 0;\n"
+                "  for (var i = 0; i < BF_K; i++) {\n"
+                "    var idx = ((h1 + Math.imul(i, h2)) >>> 0) % BF_M;\n"
+                "    if ((BF_BITS[idx >> 3] & (1 << (idx & 7))) === 0) return false;\n"
+                "  }\n"
+                "  return true;\n"
+                "}\n"
+                "function inSet(h, set) {\n"
+                "  if (set[h]) return true;\n"
+                "  var idx = h.indexOf('.');\n"
+                "  while (idx !== -1) {\n"
+                "    h = h.slice(idx + 1);\n"
+                "    if (set[h]) return true;\n"
+                "    idx = h.indexOf('.');\n"
+                "  }\n"
+                "  return false;\n"
+                "}\n"
+                "function inChina(h) {\n"
+                "  if (bfHas('=' + h) || bfHas(h)) return true;\n"
+                "  var idx = h.indexOf('.');\n"
+                "  while (idx !== -1) {\n"
+                "    h = h.slice(idx + 1);\n"
+                "    if (bfHas(h)) return true;\n"
+                "    idx = h.indexOf('.');\n"
+                "  }\n"
+                "  return false;\n"
+                "}\n"
+                "function FindProxyForURL(url, host) {\n"
+                "  if (!host) return 'DIRECT';\n"
+                "  var h = host.toLowerCase();\n"
+                "  if (h === 'localhost' || h.indexOf('.') === -1 || h.indexOf(':') !== -1 || LAN_RE.test(h) || h.endsWith('.local')) return 'DIRECT';\n"
+                "  if (inSet(h, FORCE_PROXY)) return PROXY;\n"
+                "  if (inSet(h, FORCE_DIRECT)) return 'DIRECT';\n"
+                "  if (inChina(h)) return 'DIRECT';\n"
+                "  return PROXY;\n"
+                "}\n"
+            )
+            self.pac_size_kb = len(self.pac_script.encode("utf-8")) / 1024.0
+            if apply_registry and self.current_mode == "PAC":
+                set_system_pac(self.pac_url())
+
+    def sync_mode(self, force_apply=False):
+        with self.lock:
+            if self.manual_paused:
+                target = "PAUSED"
+            elif self.tun_active:
+                target = "TUN"
+            else:
+                target = "PAC"
+
+            if target != self.current_mode or force_apply:
+                self.current_mode = target
+                if target == "PAC":
+                    set_system_pac(self.pac_url())
+                else:
+                    clear_system_pac()
+
+    def save_rules(self):
+        with self.lock:
+            RULES_PATH.write_text(
+                json.dumps(self.rules, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+    def add_rule(self, list_name: str, raw_domain: str):
+        domain = normalize_domain(raw_domain)
+        if not domain or list_name not in ("force_proxy", "force_direct"):
+            return False, "无效的域名或规则类型"
+        other = "force_direct" if list_name == "force_proxy" else "force_proxy"
+        with self.lock:
+            if domain in self.rules[other]:
+                self.rules[other].remove(domain)
+            if domain not in self.rules[list_name]:
+                self.rules[list_name].insert(0, domain)
+            self.save_rules()
+            self.rebuild_pac(apply_registry=True)
+        return True, domain
+
+    def remove_rule(self, list_name: str, raw_domain: str):
+        domain = normalize_domain(raw_domain)
+        if list_name not in ("force_proxy", "force_direct"):
+            return False
+        with self.lock:
+            if domain in self.rules[list_name]:
+                self.rules[list_name].remove(domain)
+                self.save_rules()
+                self.rebuild_pac(apply_registry=True)
+                return True
+        return False
+
+    def push_log(self, entry: dict):
+        with self.lock:
+            self.logs.append(entry)
+            dead = []
+            for q in self.subscribers:
+                try:
+                    q.put_nowait(entry)
+                except queue.Full:
+                    dead.append(q)
+            for q in dead:
+                self.subscribers.discard(q)
+
+    def status_dict(self):
+        with self.lock:
+            return {
+                "mode": self.current_mode,
+                "manual_paused": self.manual_paused,
+                "tun_active": self.tun_active,
+                "tun_interfaces": self.tun_interfaces,
+                "connected_interfaces": self.connected_interfaces,
+                "pac_version": self.pac_version,
+                "pac_size_kb": round(self.pac_size_kb, 1),
+                "pac_url": self.pac_url(),
+                "log_file": os.path.basename(self.current_log_file) if self.current_log_file else "(未检测到日志)",
+            }
+
+
+# ---------------- 后台线程：TUN 监控 & 日志追踪 ----------------
+
+def tun_monitor_loop(state: HelperState):
+    keywords = [k.lower() for k in state.cfg["tun_keywords"]]
+    while not state.stop_event.is_set():
+        connected = get_connected_interfaces()
+        tuns = [name for name in connected if any(k in name.lower() for k in keywords)]
+        with state.lock:
+            state.connected_interfaces = connected
+            state.tun_interfaces = tuns
+            state.tun_active = len(tuns) > 0
+        state.sync_mode()
+        state.stop_event.wait(1.5)
+
+
+def parse_log_line(line: str, is_error_log: bool = False):
+    if is_error_log:
+        m = ERROR_LOG_PATTERN.search(line)
+        if not m:
+            return None
+        outbound = (m.group("outbound") or "default").strip()
+        return {
+            "time": m.group("time").split()[-1],
+            "proto": m.group("proto").upper(),
+            "host": m.group("host").strip("[]"),
+            "port": m.group("port"),
+            "inbound": "tun",
+            "outbound": outbound,
+        }
+
+    m = LOG_PATTERN.search(line)
+    if not m:
+        return None
+    host = m.group("host").strip("[]")
+    proto = (m.group("proto") or "HTTP").upper()
+    port = m.group("port") or ("443" if proto == "HTTPS" else "80")
+    return {
+        "time": m.group("time").split()[-1],
+        "proto": proto,
+        "host": host,
+        "port": port,
+        "inbound": (m.group("inbound") or "").strip(),
+        "outbound": (m.group("outbound") or "").strip(),
+    }
+
+
+def find_latest_log_file(log_dir: str, prefix: str):
+    pattern = os.path.join(log_dir, f"{prefix}*.txt")
+    files = glob.glob(pattern)
+    return max(files) if files else ""
+
+
+def log_tail_loop(state: HelperState):
+    log_dir = state.cfg["log_dir"]
+    access_prefix = state.cfg["log_prefix"]
+    error_prefix = "Verror_"
+    current_path = ""
+    current_is_error = False
+    fh = None
+
+    while not state.stop_event.is_set():
+        want_error = state.tun_active
+        prefix = error_prefix if want_error else access_prefix
+        latest = find_latest_log_file(log_dir, prefix)
+
+        if latest and (latest != current_path or want_error != current_is_error):
+            if fh:
+                fh.close()
+                fh = None
+            current_path = latest
+            current_is_error = want_error
+            with state.lock:
+                state.current_log_file = current_path
+            try:
+                fh = open(current_path, "r", encoding="utf-8", errors="ignore")
+                for line in deque(fh, maxlen=100):
+                    item = parse_log_line(line, is_error_log=current_is_error)
+                    if item:
+                        state.push_log(item)
+            except OSError:
+                fh = None
+
+        if fh:
+            try:
+                cur_pos = fh.tell()
+                size = os.path.getsize(current_path)
+                # 日志超过 10 MB 时尝试安全截断，防止长期挂机撑爆磁盘
+                if size > MAX_LOG_BYTES:
+                    try:
+                        with open(current_path, "r+", encoding="utf-8") as tf:
+                            tf.truncate(0)
+                        fh.seek(0)
+                        size = 0
+                    except OSError:
+                        pass
+                if size < cur_pos:
+                    fh.seek(0)
+                while True:
+                    line = fh.readline()
+                    if not line:
+                        break
+                    item = parse_log_line(line, is_error_log=current_is_error)
+                    if item:
+                        state.push_log(item)
+            except OSError:
+                fh.close()
+                fh = None
+                current_path = ""
+
+        state.stop_event.wait(0.35)
+
+    if fh:
+        fh.close()
+
+
+# ---------------- HTTP & SSE 服务 ----------------
+
+def make_handler(state: HelperState, server_ref: list, tray_ref: list):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, obj, code=200):
+            data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_json(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self):
+            path = urllib.parse.urlparse(self.path).path
+
+            if path == "/" or path == "/index.html":
+                if not UI_INDEX_PATH.exists():
+                    self.send_error(404, "ui/index.html not found")
+                    return
+                body = UI_INDEX_PATH.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/proxy.pac":
+                with state.lock:
+                    pac_bytes = state.pac_script.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Content-Length", str(len(pac_bytes)))
+                self.end_headers()
+                self.wfile.write(pac_bytes)
+                return
+
+            if path == "/api/status":
+                self._send_json(state.status_dict())
+                return
+
+            if path == "/api/rules":
+                with state.lock:
+                    self._send_json({
+                        "force_proxy": list(state.rules["force_proxy"]),
+                        "force_direct": list(state.rules["force_direct"]),
+                        "china_count": len(state.china_suffix) + len(state.china_full),
+                    })
+                return
+
+            if path == "/api/firewall":
+                self._send_json({
+                    "is_admin": is_admin(),
+                    "physical_interfaces": state.physical_interfaces(),
+                    "rules": list_firewall_rules(),
+                })
+                return
+
+            if path == "/api/processes":
+                self._send_json({"processes": list_running_processes()})
+                return
+
+            if path == "/api/logs/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+
+                q = queue.Queue(maxsize=200)
+                with state.lock:
+                    snapshot = list(state.logs)
+                    state.subscribers.add(q)
+                try:
+                    for item in snapshot:
+                        self.wfile.write(f"data: {json.dumps(item, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                    while not state.stop_event.is_set():
+                        try:
+                            item = q.get(timeout=15)
+                            self.wfile.write(f"data: {json.dumps(item, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    with state.lock:
+                        state.subscribers.discard(q)
+                return
+
+            self.send_error(404)
+
+        def do_POST(self):
+            path = urllib.parse.urlparse(self.path).path
+            body = self._read_json()
+
+            if path == "/api/rules":
+                ok, msg = state.add_rule(body.get("list", ""), body.get("domain", ""))
+                self._send_json({"ok": ok, "domain": msg, "pac_version": state.pac_version}, 200 if ok else 400)
+                return
+
+            if path == "/api/firewall":
+                ok, msg = add_firewall_rule(body.get("program", ""), body.get("interfaces", []))
+                self._send_json({"ok": ok, "message": msg}, 200 if ok else 400)
+                return
+
+            if path == "/api/mode":
+                with state.lock:
+                    state.manual_paused = bool(body.get("paused", False))
+                state.sync_mode(force_apply=True)
+                self._send_json(state.status_dict())
+                return
+
+            if path == "/api/shutdown":
+                self._send_json({"ok": True})
+                threading.Thread(
+                    target=lambda: (time.sleep(0.2), shutdown_all(state, server_ref[0], tray_ref[0])),
+                    daemon=True,
+                ).start()
+                return
+
+            self.send_error(404)
+
+        def do_PUT(self):
+            path = urllib.parse.urlparse(self.path).path
+            body = self._read_json()
+
+            if path == "/api/firewall":
+                ok, msg = toggle_firewall_rule(body.get("name", ""), bool(body.get("enabled", True)))
+                self._send_json({"ok": ok, "message": msg}, 200 if ok else 400)
+                return
+
+            self.send_error(404)
+
+        def do_DELETE(self):
+            path = urllib.parse.urlparse(self.path).path
+            body = self._read_json()
+
+            if path == "/api/rules":
+                ok = state.remove_rule(body.get("list", ""), body.get("domain", ""))
+                self._send_json({"ok": ok, "pac_version": state.pac_version})
+                return
+
+            if path == "/api/firewall":
+                ok, msg = delete_firewall_rule(body.get("name", ""))
+                self._send_json({"ok": ok, "message": msg}, 200 if ok else 400)
+                return
+
+            self.send_error(404)
+
+    return Handler
+
+
+def create_tray_image():
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((4, 4, 60, 60), fill=(15, 23, 42, 255), outline=(56, 189, 248, 255), width=4)
+    draw.polygon([(20, 22), (32, 46), (44, 22)], outline=(34, 197, 94, 255), width=4)
+    return img
+
+
+def shutdown_all(state: HelperState, httpd, tray_icon=None):
+    if state.stop_event.is_set():
+        return
+    state.stop_event.set()
+    clear_system_pac()
+    if httpd:
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+    if tray_icon:
+        tray_icon.stop()
+
+
+class QuietHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def main():
+    # 单实例互斥锁：防止重复启动，若已在运行则直接打开控制台
+    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\v2helper_single_instance")
+    if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        webbrowser.open("http://127.0.0.1:18080/")
+        return
+
+    state = HelperState()
+    atexit.register(clear_system_pac)
+
+    server_ref = [None]
+    tray_ref = [None]
+    httpd = QuietHTTPServer(
+        (state.cfg["listen_host"], state.cfg["listen_port"]),
+        make_handler(state, server_ref, tray_ref),
+    )
+    httpd.daemon_threads = True
+    server_ref[0] = httpd
+
+    def on_signal(signum, frame):
+        shutdown_all(state, httpd, tray_ref[0])
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    threading.Thread(target=tun_monitor_loop, args=(state,), daemon=True).start()
+    threading.Thread(target=log_tail_loop, args=(state,), daemon=True).start()
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    if state.cfg.get("open_browser_on_start", False):
+        threading.Timer(0.6, lambda: webbrowser.open(state.ui_url())).start()
+
+    def on_open(icon, item):
+        webbrowser.open(state.ui_url())
+
+    def on_toggle_pause(icon, item):
+        with state.lock:
+            state.manual_paused = not state.manual_paused
+        state.sync_mode(force_apply=True)
+
+    def on_exit(icon, item):
+        shutdown_all(state, httpd, icon)
+
+    menu = pystray.Menu(
+        pystray.MenuItem("打开控制台", on_open, default=True),
+        pystray.MenuItem(
+            lambda item: "恢复自动 PAC" if state.manual_paused else "暂停 PAC",
+            on_toggle_pause,
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("安全退出", on_exit),
+    )
+    icon = pystray.Icon("v2helper", create_tray_image(), "v2helper", menu)
+    tray_ref[0] = icon
+
+    try:
+        icon.run()
+    finally:
+        shutdown_all(state, httpd, None)
+        clear_system_pac()
+
+
+if __name__ == "__main__":
+    main()
