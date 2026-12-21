@@ -75,10 +75,20 @@ public static class SystemServices
     {
         try
         {
+            string[] ignoreKeywords =
+            [
+                "wfp ", "qos packet scheduler", "lightweight filter",
+                "hyper-v virtual switch", "vswitch", "vethernet",
+                "virtual filtering platform", "npcap", "teredo",
+                "isatap", "6to4", "本地连接*", "local area connection*"
+            ];
+
             return NetworkInterface.GetAllNetworkInterfaces()
                 .Where(n => n.OperationalStatus == OperationalStatus.Up &&
-                            n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+                            n.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
+                            n.NetworkInterfaceType != NetworkInterfaceType.Tunnel)
                 .Select(n => n.Name)
+                .Where(name => !ignoreKeywords.Any(k => name.Contains(k, StringComparison.OrdinalIgnoreCase)))
                 .Distinct()
                 .ToList();
         }

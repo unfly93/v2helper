@@ -14,3 +14,10 @@ obj/
 publish/
 .vs/
 *.user
+
+# 本地直接运行的可执行文件与产物
+*.exe
+*.pdb
+*.dll
+Microsoft.Web.WebView2.*.xml
+*.WebView2/
