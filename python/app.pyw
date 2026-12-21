@@ -28,10 +28,26 @@ BASE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BASE_DIR.parent if (BASE_DIR.parent / "ui" / "index.html").exists() else BASE_DIR
 CONFIG_PATH = ROOT_DIR / "config.json"
 RULES_PATH = ROOT_DIR / "rules.json"
-CHINA_PATH = BASE_DIR / "china_domains.txt"
 UI_INDEX_PATH = ROOT_DIR / "ui" / "index.html"
 FW_PREFIX = "V2Helper_NoPhysUDP_"
 MAX_LOG_BYTES = 10 * 1024 * 1024
+
+
+def _detect_is_zh() -> bool:
+    try:
+        fn = ctypes.windll.kernel32.GetUserDefaultUILanguage
+        fn.restype = ctypes.c_ushort
+        return (fn() & 0x3FF) == 0x04  # LANG_CHINESE
+    except Exception:
+        return False
+
+
+IS_ZH = _detect_is_zh()
+
+
+def _t(zh: str, en: str) -> str:
+    return zh if IS_ZH else en
+
 
 DEFAULT_CONFIG = {
     "v2rayn_dir": "",
@@ -368,9 +384,9 @@ def list_firewall_rules():
 def add_firewall_rule(program_path: str, interfaces: list[str]):
     prog = program_path.strip().strip('"').strip("'")
     if not prog or not prog.lower().endswith(".exe"):
-        return False, "请输入有效的 .exe 程序路径"
+        return False, _t("请输入有效的 .exe 程序路径", "Please enter a valid .exe program path.")
     if not interfaces:
-        return False, "请至少选择一个物理网卡"
+        return False, _t("请至少选择一个物理网卡", "Please select at least one physical NIC.")
 
     exe_name = os.path.splitext(os.path.basename(prog))[0]
     short_hash = hashlib.md5(prog.lower().encode("utf-8")).hexdigest()[:6]
@@ -387,12 +403,15 @@ def add_firewall_rule(program_path: str, interfaces: list[str]):
         _run_ps(ps, require_admin=True, timeout=20)
         return True, rule_name
     except Exception as e:
-        return False, f"添加失败（可能取消了 UAC 授权）: {e}"
+        return False, _t(
+            f"添加失败（可能取消了 UAC 授权）: {e}",
+            f"Failed to add rule (UAC may have been canceled): {e}",
+        )
 
 
 def toggle_firewall_rule(rule_name: str, enabled: bool):
     if not rule_name.startswith(FW_PREFIX):
-        return False, "仅允许操作本工具创建的规则"
+        return False, _t("仅允许操作本工具创建的规则", "Only rules created by this tool can be modified.")
     val = "True" if enabled else "False"
     ps = f"Set-NetFirewallRule -DisplayName {_ps_quote(rule_name)} -Enabled {val}"
     try:
@@ -404,7 +423,7 @@ def toggle_firewall_rule(rule_name: str, enabled: bool):
 
 def delete_firewall_rule(rule_name: str):
     if not rule_name.startswith(FW_PREFIX):
-        return False, "仅允许删除本工具创建的规则"
+        return False, _t("仅允许删除本工具创建的规则", "Only rules created by this tool can be deleted.")
     ps = f"Remove-NetFirewallRule -DisplayName {_ps_quote(rule_name)} -ErrorAction SilentlyContinue"
     try:
         _run_ps(ps, require_admin=True, timeout=20)
@@ -478,17 +497,12 @@ class HelperState:
         geosite_path = self.resolve_geosite_path()
         tags = self.cfg.get("geosite_tags", ["CN", "APPLE-CN"])
         suffix, full = list(DEFAULT_CHINA_DOMAINS), []
+
         if geosite_path and os.path.isfile(geosite_path):
             try:
                 suffix, full = parse_geosite_dat(geosite_path, tags)
             except Exception:
                 pass
-        elif CHINA_PATH.exists():
-            suffix = [
-                line.strip().lower()
-                for line in CHINA_PATH.read_text(encoding="utf-8").splitlines()
-                if line.strip() and not line.strip().startswith("#")
-            ]
 
         m, k, b64 = build_bloom_filter(suffix, full)
         with self.lock:
@@ -502,7 +516,7 @@ class HelperState:
         if d.lower().endswith(".exe"):
             d = os.path.dirname(d)
         if not d or not os.path.isdir(d):
-            return False, "目录不存在，请检查路径"
+            return False, _t("目录不存在，请检查路径", "Directory does not exist. Please check the path.")
         with self.lock:
             self.cfg["v2rayn_dir"] = d
             self.cfg["log_dir"] = ""
@@ -510,7 +524,7 @@ class HelperState:
             self._save_config()
             self.config_version += 1
         self.reload_geosite(apply_registry=True)
-        return True, "已保存并热重载 geosite 与日志监听"
+        return True, _t("已保存并热重载 geosite 与日志监听", "Saved and reloaded geosite and log tailing.")
 
     def config_dict(self):
         with self.lock:
@@ -636,7 +650,7 @@ class HelperState:
     def add_rule(self, list_name: str, raw_domain: str):
         domain = normalize_domain(raw_domain)
         if not domain or list_name not in ("force_proxy", "force_direct"):
-            return False, "无效的域名或规则类型"
+            return False, _t("无效的域名或规则类型", "Invalid domain or rule type")
         other = "force_direct" if list_name == "force_proxy" else "force_proxy"
         with self.lock:
             if domain in self.rules[other]:
@@ -682,6 +696,7 @@ class HelperState:
                 "pac_version": self.pac_version,
                 "pac_size_kb": round(self.pac_size_kb, 1),
                 "pac_url": self.pac_url(),
+                # 保持 "(未检测到日志)" 作为固定标识，由前端 ui/index.html 按所选语言渲染
                 "log_file": os.path.basename(self.current_log_file) if self.current_log_file else "(未检测到日志)",
             }
 
@@ -1062,13 +1077,13 @@ def main():
         shutdown_all(state, httpd, icon)
 
     menu = pystray.Menu(
-        pystray.MenuItem("打开控制台", on_open, default=True),
+        pystray.MenuItem(_t("打开控制台", "Open Console"), on_open, default=True),
         pystray.MenuItem(
-            lambda item: "恢复自动 PAC" if state.manual_paused else "暂停 PAC",
+            lambda item: _t("恢复自动 PAC", "Resume Auto PAC") if state.manual_paused else _t("暂停 PAC", "Pause PAC"),
             on_toggle_pause,
         ),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("安全退出", on_exit),
+        pystray.MenuItem(_t("安全退出", "Safe Exit"), on_exit),
     )
     icon = pystray.Icon("v2helper", create_tray_image(), "v2helper", menu)
     tray_ref[0] = icon

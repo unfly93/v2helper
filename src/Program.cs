@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.Net.NetworkInformation;
 using System.Text;
 using System.Text.Json;
@@ -14,6 +15,14 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Web.WebView2.WinForms;
 
 namespace V2Helper;
+
+public static class L10n
+{
+    public static bool IsZh { get; } =
+        CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+
+    public static string T(string zh, string en) => IsZh ? zh : en;
+}
 
 public class AppConfig
 {
@@ -95,7 +104,6 @@ public class HelperState
             File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new AppConfig(), JsonOpts));
         Cfg = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(ConfigPath)) ?? new AppConfig();
 
-        // 若未配置有效路径，启动时自动探测正在运行的 v2rayN.exe
         if (string.IsNullOrWhiteSpace(Cfg.V2RayNDir) &&
             string.IsNullOrWhiteSpace(Cfg.LogDir) &&
             string.IsNullOrWhiteSpace(Cfg.GeositePath))
@@ -167,7 +175,7 @@ public class HelperState
         if (dir.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             dir = Path.GetDirectoryName(dir) ?? "";
         if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
-            return (false, "目录不存在，请检查路径");
+            return (false, L10n.T("目录不存在，请检查路径", "Directory does not exist. Please check the path."));
 
         lock (_lock)
         {
@@ -178,7 +186,7 @@ public class HelperState
             _configVersion++;
         }
         ReloadGeoSite(applyRegistry: true);
-        return (true, "已保存并热重载 geosite 与日志监听");
+        return (true, L10n.T("已保存并热重载 geosite 与日志监听", "Saved and reloaded geosite and log tailing."));
     }
 
     public object ConfigDto()
@@ -264,7 +272,7 @@ public class HelperState
     {
         string dom = NormalizeDomain(rawDomain);
         if (string.IsNullOrEmpty(dom) || (listName != "force_proxy" && listName != "force_direct"))
-            return (false, "无效的域名或规则类型");
+            return (false, L10n.T("无效的域名或规则类型", "Invalid domain or rule type"));
 
         lock (_lock)
         {
@@ -459,6 +467,7 @@ public class HelperState
                 pac_version = PacVersion,
                 pac_size_kb = Math.Round(PacSizeKb, 1),
                 pac_url = PacUrl,
+                // 保持 "(未检测到日志)" 作为固定标识，由前端 ui/index.html 按所选语言渲染
                 log_file = string.IsNullOrEmpty(CurrentLogFile) ? "(未检测到日志)" : Path.GetFileName(CurrentLogFile)
             };
         }
@@ -487,7 +496,7 @@ public class MainForm : Form
     public MainForm(string url)
     {
         _url = url;
-        Text = "v2helper 控制台";
+        Text = L10n.T("v2helper 控制台", "v2helper Console");
         Width = 1120;
         Height = 760;
         StartPosition = FormStartPosition.CenterScreen;
@@ -676,15 +685,30 @@ internal static class Program
 
         mainForm = new MainForm(state.UiUrl);
         var menu = new ContextMenuStrip();
-        var openItem = new ToolStripMenuItem("打开控制台", null, (_, _) => { mainForm.Show(); mainForm.Activate(); });
-        var browserItem = new ToolStripMenuItem("在浏览器中打开", null, (_, _) => Process.Start(new ProcessStartInfo(state.UiUrl) { UseShellExecute = true }));
-        var pauseItem = new ToolStripMenuItem("暂停 PAC", null, (_, _) =>
-        {
-            state.ManualPaused = !state.ManualPaused;
-            state.SyncMode(forceApply: true);
-        });
-        menu.Opening += (_, _) => pauseItem.Text = state.ManualPaused ? "恢复自动 PAC" : "暂停 PAC";
-        var exitItem = new ToolStripMenuItem("安全退出", null, (_, _) => ShutdownAll());
+        var openItem = new ToolStripMenuItem(
+            L10n.T("打开控制台", "Open Console"),
+            null,
+            (_, _) => { mainForm.Show(); mainForm.Activate(); });
+        var browserItem = new ToolStripMenuItem(
+            L10n.T("在浏览器中打开", "Open in Browser"),
+            null,
+            (_, _) => Process.Start(new ProcessStartInfo(state.UiUrl) { UseShellExecute = true }));
+        var pauseItem = new ToolStripMenuItem(
+            L10n.T("暂停 PAC", "Pause PAC"),
+            null,
+            (_, _) =>
+            {
+                state.ManualPaused = !state.ManualPaused;
+                state.SyncMode(forceApply: true);
+            });
+        menu.Opening += (_, _) =>
+            pauseItem.Text = state.ManualPaused
+                ? L10n.T("恢复自动 PAC", "Resume Auto PAC")
+                : L10n.T("暂停 PAC", "Pause PAC");
+        var exitItem = new ToolStripMenuItem(
+            L10n.T("安全退出", "Safe Exit"),
+            null,
+            (_, _) => ShutdownAll());
         menu.Items.AddRange([openItem, browserItem, pauseItem, new ToolStripSeparator(), exitItem]);
 
         tray = new NotifyIcon
