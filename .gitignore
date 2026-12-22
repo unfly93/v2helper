@@ -21,3 +21,4 @@ publish/
 *.dll
 Microsoft.Web.WebView2.*.xml
 *.WebView2/
+*.bak

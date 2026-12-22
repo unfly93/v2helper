@@ -397,6 +397,7 @@
     <span id="modeBadge" class="badge badge-PAC">连接中...</span>
     <div id="pacInfo" class="meta">PAC v-</div>
     <div id="udpLinkInfo" class="meta">UDP: -</div>
+    <div id="conflictLinkInfo" class="meta">-</div>
     <div id="nicInfo" class="meta">-</div>
     <div id="logFile" class="meta">-</div>
   </div>
@@ -564,6 +565,32 @@
       <div id="cfgStatus" class="meta" data-i18n="cfgLoading">正在读取路径状态...</div>
     </div>
 
+    <!-- 冲突程序 / 加速器联动控制卡 -->
+    <div class="card">
+      <div class="fw-auto-row">
+        <label class="fw-auto-toggle">
+          <input id="autoDisableTunWithAppsCb" type="checkbox" onchange="updateConflictTunSettings()" />
+          <span data-i18n="conflictAutoToggleLabel">检测到指定程序（如加速器）时自动关闭 v2rayN TUN 模式</span>
+        </label>
+        <span id="conflictAutoStateTag" class="tag">-</span>
+      </div>
+      <div class="meta" data-i18n="conflictAutoToggleDesc"></div>
+      <div class="bar">
+        <select id="conflictProcSelect" style="max-width:220px;" onchange="onSelectConflictProc()">
+          <option value="">--</option>
+        </select>
+        <input id="conflictAppInput" type="text" data-i18n-placeholder="conflictAppPlaceholder" placeholder="输入进程名（如 uu.exe、leigod.exe）或从左侧选择..." />
+        <button class="btn-proxy" onclick="addConflictApp()" data-i18n="conflictAddAppBtn">+ 添加程序</button>
+        <button onclick="loadProcesses()" data-i18n="refreshProc">刷新进程</button>
+      </div>
+      <div id="conflictAppsWrap" class="chip-wrap"></div>
+      <div class="bar">
+        <span class="meta" data-i18n="conflictNicLabel">排除虚拟网卡关键词：</span>
+        <input id="conflictNicInput" type="text" data-i18n-placeholder="conflictNicPlaceholder" placeholder="逗号分隔，如 uu, netease, leigod, qiyou（防与 v2rayN TUN 混淆）" />
+        <button class="btn-direct" onclick="saveConflictNicKeywords()" data-i18n="conflictSaveNicBtn">保存关键词</button>
+      </div>
+    </div>
+
     <div class="card">
       <div style="font-weight:600;" data-i18n="guideSummary">v2rayN 前置检查与使用说明</div>
       <ul class="guide-list">
@@ -596,6 +623,24 @@ const I18N = {
     udpSidePending: "TUN 确认延迟中...",
     udpSideGuard: "物理网卡防漏中",
     udpSideManual: "仅手动控制",
+    conflictSideLabel: "联动",
+    conflictSideOff: "已关闭",
+    conflictSideIdle: "待机中",
+    conflictSideSuspended: "已暂关 TUN",
+    conflictSideRunningPac: "运行中 (保持 PAC)",
+    conflictAutoToggleLabel: "检测到指定程序（如加速器）时自动关闭 v2rayN TUN 模式",
+    conflictAutoToggleDesc: "列表内任意程序启动时：若 v2rayN 当前开启了 TUN，则自动关闭 TUN 并重启 v2rayN（切回 PAC 防冲突），全部退出后自动恢复开启 TUN；若启动前本就是 PAC 模式，则全程保持 PAC。",
+    conflictAutoStateOff: "联动已关闭",
+    conflictAutoStateIdle: "待机中（未检测到目标程序）",
+    conflictAutoStateSuspended: "已暂关 TUN，退出后恢复",
+    conflictAutoStateRunningPac: "运行中（原为 PAC，保持不变）",
+    conflictAppPlaceholder: "输入进程名（如 uu.exe、leigod.exe）或从左侧选择...",
+    conflictAddAppBtn: "+ 添加程序",
+    conflictAppsEmpty: "暂无监控程序（点击上方添加）",
+    conflictNicLabel: "排除虚拟网卡关键词：",
+    conflictNicPlaceholder: "逗号分隔，如 uu, netease, leigod, qiyou（防与 v2rayN TUN 混淆）",
+    conflictSaveNicBtn: "保存关键词",
+    conflictSavedMsg: "已保存",
     connectedNics: "网卡",
     none: "无",
     logLabel: "日志",
@@ -700,6 +745,24 @@ const I18N = {
     udpSidePending: "TUN Delay Confirm...",
     udpSideGuard: "Phys-NIC Guard",
     udpSideManual: "Manual Only",
+    conflictSideLabel: "Apps",
+    conflictSideOff: "Auto-Link Off",
+    conflictSideIdle: "Standby",
+    conflictSideSuspended: "TUN Paused",
+    conflictSideRunningPac: "Active (PAC Kept)",
+    conflictAutoToggleLabel: "Auto-disable v2rayN TUN mode when listed apps (e.g. boosters) run",
+    conflictAutoToggleDesc: "When any listed app starts: if v2rayN TUN is ON, auto-disable TUN and restart v2rayN into PAC mode, then restore TUN once all exit. If already in PAC mode, stays in PAC.",
+    conflictAutoStateOff: "Auto-Link Off",
+    conflictAutoStateIdle: "Standby (no target app running)",
+    conflictAutoStateSuspended: "TUN paused, will restore on exit",
+    conflictAutoStateRunningPac: "Active (already PAC, unchanged)",
+    conflictAppPlaceholder: "Enter process name (e.g. uu.exe, leigod.exe) or pick from left...",
+    conflictAddAppBtn: "+ Add App",
+    conflictAppsEmpty: "No apps configured yet",
+    conflictNicLabel: "Exclude virtual NIC keywords:",
+    conflictNicPlaceholder: "Comma-separated, e.g. uu, netease, leigod, qiyou (avoids TUN confusion)",
+    conflictSaveNicBtn: "Save Keywords",
+    conflictSavedMsg: "Saved",
     connectedNics: "NICs",
     none: "None",
     logLabel: "Log",
@@ -810,6 +873,10 @@ let hostMap = new Map();
 let isSavingCfg = false;
 let isAddingFw = false;
 let isUpdatingAutoToggle = false;
+let isUpdatingConflictCfg = false;
+let conflictAppsList = [];
+let conflictNicKeywords = [];
+let conflictNicDirty = false;
 let lastFwSyncKey = "";
 let firewallInitialized = false;
 
@@ -939,10 +1006,151 @@ function toTargetDomain(host) {
   return last2;
 }
 
+function normalizeAppName(raw) {
+  let s = String(raw || "").trim().replace(/^["']|["']$/g, "");
+  if (!s) return "";
+  const parts = s.split(/[\\/]/);
+  s = (parts[parts.length - 1] || "").trim().toLowerCase();
+  if (!s) return "";
+  if (!s.endsWith(".exe")) s += ".exe";
+  return s;
+}
+
+function renderConflictLinkState() {
+  const autoOn = statusData.auto_disable_tun_with_apps ?? cfgData?.auto_disable_tun_with_apps ?? true;
+  const running = statusData.conflict_apps_running || [];
+  const active = !!statusData.conflict_app_active || running.length > 0;
+  const suspended = !!statusData.conflict_tun_suspended;
+
+  const apps = cfgData?.tun_conflict_apps ?? statusData.tun_conflict_apps ?? conflictAppsList;
+  const nicKws = cfgData?.tun_conflict_nic_keywords ?? statusData.tun_conflict_nic_keywords ?? conflictNicKeywords;
+  conflictAppsList = Array.isArray(apps) ? [...apps] : [];
+  conflictNicKeywords = Array.isArray(nicKws) ? [...nicKws] : [];
+
+  const cb = document.getElementById("autoDisableTunWithAppsCb");
+  if (cb && !isUpdatingConflictCfg) cb.checked = !!autoOn;
+
+  const nicInput = document.getElementById("conflictNicInput");
+  if (nicInput && !conflictNicDirty && document.activeElement !== nicInput) {
+    nicInput.value = conflictNicKeywords.join(", ");
+  }
+
+  const runningSet = new Set(running.map(x => String(x).toLowerCase()));
+  const wrap = document.getElementById("conflictAppsWrap");
+  if (wrap) {
+    if (!conflictAppsList.length) {
+      wrap.innerHTML = `<span class="meta">${escHtml(t("conflictAppsEmpty"))}</span>`;
+    } else {
+      wrap.innerHTML = conflictAppsList.map(app => {
+        const isRun = runningSet.has(String(app).toLowerCase());
+        const style = isRun ? ` style="border-color:rgba(245,158,11,.55);color:var(--amber);"` : "";
+        return `<span class="chip"${style}>${escHtml(app)}<span class="del" data-app="${escHtml(app)}">×</span></span>`;
+      }).join("");
+    }
+  }
+
+  const runSuffix = running.length ? ` (${running.join(", ")})` : "";
+  const sideEl = document.getElementById("conflictLinkInfo");
+  if (sideEl) {
+    let txt = t("conflictSideIdle");
+    let color = "var(--muted)";
+    if (!autoOn) {
+      txt = t("conflictSideOff");
+    } else if (suspended) {
+      txt = `${t("conflictSideSuspended")}${runSuffix}`;
+      color = "var(--amber)";
+    } else if (active) {
+      txt = `${t("conflictSideRunningPac")}${runSuffix}`;
+      color = "var(--green)";
+    }
+    sideEl.innerHTML = `${escHtml(t("conflictSideLabel"))}: <span style="color:${color};font-weight:600;">${escHtml(txt)}</span>`;
+  }
+
+  const tag = document.getElementById("conflictAutoStateTag");
+  if (tag) {
+    if (!autoOn) {
+      tag.textContent = t("conflictAutoStateOff");
+      tag.className = "tag";
+    } else if (suspended) {
+      tag.textContent = `${t("conflictAutoStateSuspended")}${runSuffix}`;
+      tag.className = "tag tag-warn";
+    } else if (active) {
+      tag.textContent = `${t("conflictAutoStateRunningPac")}${runSuffix}`;
+      tag.className = "tag tag-direct";
+    } else {
+      tag.textContent = t("conflictAutoStateIdle");
+      tag.className = "tag tag-proxy";
+    }
+  }
+}
+
+async function saveConflictTunConfig(payload) {
+  if (isUpdatingConflictCfg) return;
+  const cb = document.getElementById("autoDisableTunWithAppsCb");
+  isUpdatingConflictCfg = true;
+  if (cb) cb.disabled = true;
+  try {
+    const r = await fetch("/api/conflict-tun", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const d = await r.json();
+    if (d.status) statusData = d.status;
+    if (d.config) cfgData = d.config;
+    renderConfig();
+    renderStatus();
+  } catch (e) {
+    await Promise.all([fetchConfig(), fetchStatus()]);
+  } finally {
+    isUpdatingConflictCfg = false;
+    if (cb) cb.disabled = false;
+    renderConflictLinkState();
+  }
+}
+
+function updateConflictTunSettings() {
+  const cb = document.getElementById("autoDisableTunWithAppsCb");
+  saveConflictTunConfig({ enabled: !!cb.checked });
+}
+
+function onSelectConflictProc() {
+  const val = document.getElementById("conflictProcSelect").value;
+  if (val) document.getElementById("conflictAppInput").value = val;
+}
+
+async function addConflictApp() {
+  const input = document.getElementById("conflictAppInput");
+  const app = normalizeAppName(input.value);
+  if (!app) return;
+  const next = Array.from(new Set([...conflictAppsList.map(normalizeAppName).filter(Boolean), app]));
+  input.value = "";
+  await saveConflictTunConfig({ apps: next });
+}
+
+async function removeConflictApp(app) {
+  const target = normalizeAppName(app);
+  const next = conflictAppsList.map(normalizeAppName).filter(x => x && x !== target);
+  await saveConflictTunConfig({ apps: next });
+}
+
+async function saveConflictNicKeywords() {
+  const input = document.getElementById("conflictNicInput");
+  const kws = Array.from(new Set(
+    String(input.value || "")
+      .split(/[,，\s]+/)
+      .map(s => s.trim().toLowerCase())
+      .filter(Boolean)
+  ));
+  conflictNicDirty = false;
+  await saveConflictTunConfig({ nic_keywords: kws });
+}
+
 function renderConfig() {
   const el = document.getElementById("cfgStatus");
   if (!cfgData) {
     el.textContent = t("cfgLoading");
+    renderConflictLinkState();
     return;
   }
   const okLog = cfgData.log_dir_exists ? t("found") : t("missing");
@@ -951,6 +1159,7 @@ function renderConfig() {
     `${escHtml(t("logDirLabel"))}: <code>${escHtml(cfgData.log_dir || t("notSet"))}</code> (${escHtml(okLog)})<br>` +
     `geosite.dat: <code>${escHtml(cfgData.geosite_path || t("notSet"))}</code> (${escHtml(okGeo)})`;
   document.getElementById("cfgWarnDot").classList.toggle("show", !cfgData.log_dir_exists || !cfgData.geosite_exists);
+  renderConflictLinkState();
 }
 
 async function fetchConfig() {
@@ -1062,6 +1271,7 @@ function renderStatus() {
     logHint.className = "hint hint-green";
     logHint.textContent = t("hintPAC");
     renderAutoToggleBannerState();
+    renderConflictLinkState();
     return;
   }
 
@@ -1093,6 +1303,7 @@ function renderStatus() {
   }
 
   renderAutoToggleBannerState();
+  renderConflictLinkState();
 }
 
 async function fetchStatus() {
@@ -1251,21 +1462,39 @@ function renderLogs() {
 
 function renderProcesses() {
   const sel = document.getElementById("procSelect");
+  const cSel = document.getElementById("conflictProcSelect");
   const prev = sel.value;
+  const cPrev = cSel ? cSel.value : "";
   if (procState === "loading") {
-    sel.innerHTML = `<option value="">${escHtml(t("procLoading"))}</option>`;
+    const h = `<option value="">${escHtml(t("procLoading"))}</option>`;
+    sel.innerHTML = h;
+    if (cSel) cSel.innerHTML = h;
     return;
   }
   if (procState === "error") {
-    sel.innerHTML = `<option value="">${escHtml(t("procFailed"))}</option>`;
+    const h = `<option value="">${escHtml(t("procFailed"))}</option>`;
+    sel.innerHTML = h;
+    if (cSel) cSel.innerHTML = h;
     return;
   }
   const opts = [`<option value="">${escHtml(t("procDefault"))} (${procList.length}) --</option>`];
+  const cOpts = [`<option value="">${escHtml(t("procDefault"))} (${procList.length}) --</option>`];
+  const seenNames = new Set();
   for (const p of procList) {
     opts.push(`<option value="${escHtml(p.path)}">${escHtml(p.name)}.exe</option>`);
+    const exeName = `${p.name}.exe`;
+    const low = exeName.toLowerCase();
+    if (!seenNames.has(low)) {
+      seenNames.add(low);
+      cOpts.push(`<option value="${escHtml(exeName)}">${escHtml(exeName)}</option>`);
+    }
   }
   sel.innerHTML = opts.join("");
   if (prev) sel.value = prev;
+  if (cSel) {
+    cSel.innerHTML = cOpts.join("");
+    if (cPrev) cSel.value = cPrev;
+  }
 }
 
 async function loadProcesses() {
@@ -1530,6 +1759,15 @@ document.getElementById("logList").addEventListener("click", (e) => {
     const del = e.target.closest(".del[data-list]");
     if (del) delRule(del.dataset.list, del.dataset.domain);
   });
+});
+
+document.getElementById("conflictAppsWrap").addEventListener("click", (e) => {
+  const del = e.target.closest(".del[data-app]");
+  if (del) removeConflictApp(del.dataset.app);
+});
+
+document.getElementById("conflictNicInput").addEventListener("input", () => {
+  conflictNicDirty = true;
 });
 
 document.getElementById("physNicBox").addEventListener("change", (e) => {

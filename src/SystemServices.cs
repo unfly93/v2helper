@@ -5,6 +5,8 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Microsoft.Win32;
 
@@ -194,8 +196,22 @@ public static class SystemServices
         catch { return []; }
     }
 
-    public static bool IsTunInterface(InterfaceInfo info, IEnumerable<string> keywords)
+    public static bool IsConflictNic(InterfaceInfo info, IEnumerable<string>? excludeKeywords)
     {
+        if (excludeKeywords == null) return false;
+        foreach (var k in excludeKeywords)
+        {
+            if (string.IsNullOrWhiteSpace(k)) continue;
+            if (info.Name.Contains(k, StringComparison.OrdinalIgnoreCase) ||
+                info.Description.Contains(k, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    public static bool IsTunInterface(InterfaceInfo info, IEnumerable<string> keywords, IEnumerable<string>? excludeKeywords = null)
+    {
+        if (IsConflictNic(info, excludeKeywords)) return false;
         foreach (var k in keywords)
         {
             if (string.IsNullOrWhiteSpace(k)) continue;
@@ -204,6 +220,144 @@ public static class SystemServices
                 return true;
         }
         return false;
+    }
+
+    public static List<string> ListRunningConflictApps(IEnumerable<string> targetApps)
+    {
+        var targetMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in targetApps)
+        {
+            string s = (raw ?? "").Trim().Trim('"', '\'');
+            if (string.IsNullOrEmpty(s)) continue;
+            s = Path.GetFileName(s);
+            if (!s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) s += ".exe";
+            string baseName = Path.GetFileNameWithoutExtension(s);
+            if (!string.IsNullOrEmpty(baseName))
+                targetMap[baseName] = s.ToLowerInvariant();
+        }
+
+        var running = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (targetMap.Count == 0) return [];
+
+        foreach (var p in Process.GetProcesses())
+        {
+            try
+            {
+                if (targetMap.TryGetValue(p.ProcessName, out var exeName))
+                    running.Add(exeName);
+            }
+            catch { }
+            finally { p.Dispose(); }
+        }
+
+        return running.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    public static bool? ReadV2RayNTunEnabled(string v2raynDir)
+    {
+        if (string.IsNullOrWhiteSpace(v2raynDir)) return null;
+        string cfgPath = Path.Combine(v2raynDir, "guiConfigs", "guiNConfig.json");
+        if (!File.Exists(cfgPath)) return null;
+        try
+        {
+            var root = JsonNode.Parse(File.ReadAllText(cfgPath, Encoding.UTF8)) as JsonObject;
+            var tunObj = (root?["TunModeItem"] ?? root?["tunModeItem"]) as JsonObject;
+            var valNode = tunObj?["EnableTun"] ?? tunObj?["enableTun"];
+            return valNode?.GetValue<bool>();
+        }
+        catch { return null; }
+    }
+
+    public static (bool Ok, string Message) SetV2RayNTunAndRestart(string v2raynDir, bool enableTun)
+    {
+        if (string.IsNullOrWhiteSpace(v2raynDir) || !Directory.Exists(v2raynDir))
+            return (false, L10n.T("未配置有效的 v2rayN 目录", "Valid v2rayN directory is not configured."));
+
+        string cfgPath = Path.Combine(v2raynDir, "guiConfigs", "guiNConfig.json");
+        string exePath = Path.Combine(v2raynDir, "v2rayN.exe");
+        if (!File.Exists(cfgPath))
+            return (false, L10n.T($"未找到 {cfgPath}", $"Config not found: {cfgPath}"));
+        if (!File.Exists(exePath))
+            return (false, L10n.T($"未找到 {exePath}", $"Executable not found: {exePath}"));
+
+        try
+        {
+            // 1. 先优雅关闭 v2rayN，超时再强杀，防止退出时回写旧配置
+            var v2Procs = Process.GetProcessesByName("v2rayN");
+            foreach (var p in v2Procs)
+            {
+                try { p.CloseMainWindow(); } catch { }
+            }
+            foreach (var p in v2Procs)
+            {
+                try
+                {
+                    if (!p.HasExited && !p.WaitForExit(3000))
+                    {
+                        p.Kill(entireProcessTree: true);
+                        p.WaitForExit(2000);
+                    }
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+
+            // 2. 清理位于 v2rayN 目录下的 sing-box / xray 内核进程，避免虚拟网卡残留
+            string normDir = Path.GetFullPath(v2raynDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            foreach (var coreName in new[] { "sing-box", "xray" })
+            {
+                foreach (var p in Process.GetProcessesByName(coreName))
+                {
+                    try
+                    {
+                        string? modPath = p.MainModule?.FileName;
+                        if (!string.IsNullOrEmpty(modPath) &&
+                            Path.GetFullPath(modPath).StartsWith(normDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            p.Kill(entireProcessTree: true);
+                            p.WaitForExit(1500);
+                        }
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+
+            Thread.Sleep(350);
+
+            // 3. 修改 guiNConfig.json 中的 EnableTun
+            var root = JsonNode.Parse(File.ReadAllText(cfgPath, Encoding.UTF8)) as JsonObject
+                       ?? throw new InvalidDataException("Invalid guiNConfig.json");
+            JsonObject tunObj;
+            if (root["TunModeItem"] is JsonObject upperTun) tunObj = upperTun;
+            else if (root["tunModeItem"] is JsonObject lowerTun) tunObj = lowerTun;
+            else
+            {
+                tunObj = new JsonObject();
+                root["TunModeItem"] = tunObj;
+            }
+
+            if (tunObj.ContainsKey("enableTun") && !tunObj.ContainsKey("EnableTun"))
+                tunObj["enableTun"] = enableTun;
+            else
+                tunObj["EnableTun"] = enableTun;
+
+            var opts = new JsonSerializerOptions { WriteIndented = true };
+            File.WriteAllText(cfgPath, root.ToJsonString(opts), new UTF8Encoding(false));
+
+            // 4. 重新启动 v2rayN
+            Process.Start(new ProcessStartInfo(exePath)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = v2raynDir
+            });
+
+            return (true, "ok");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
     }
 
     public static List<object> ListRunningProcesses()

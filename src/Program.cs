@@ -39,6 +39,9 @@ public class AppConfig
     [JsonPropertyName("auto_toggle_udp_with_tun")] public bool AutoToggleUdpWithTun { get; set; } = true;
     [JsonPropertyName("tun_udp_allow_delay_ms")] public int TunUdpAllowDelayMs { get; set; } = 2500;
     [JsonPropertyName("auto_paused_fw_rules")] public List<string> AutoPausedFwRules { get; set; } = [];
+    [JsonPropertyName("auto_disable_tun_with_apps")] public bool AutoDisableTunWithApps { get; set; } = true;
+    [JsonPropertyName("tun_conflict_apps")] public List<string> TunConflictApps { get; set; } = ["uu.exe"];
+    [JsonPropertyName("tun_conflict_nic_keywords")] public List<string> TunConflictNicKeywords { get; set; } = ["uu", "netease", "leigod", "qiyou", "xunyou", "biubiu"];
 }
 
 public class RulesData
@@ -92,7 +95,11 @@ public class HelperState
     public bool ManualPaused { get; set; }
     public bool TunActive { get; private set; }
     public List<string> TunInterfaces { get; private set; } = [];
+    public List<string> ConflictInterfaces { get; private set; } = [];
     public List<string> ConnectedInterfaces { get; private set; } = [];
+    private List<string> _conflictAppsRunning = [];
+    private bool _conflictTunSuspended;
+    private long _lastConflictActionTick;
     public string CurrentMode { get; private set; } = "INIT";
     public string CurrentLogFile { get; private set; } = "";
 
@@ -227,7 +234,10 @@ public class HelperState
                 log_dir_exists = !string.IsNullOrWhiteSpace(logDir) && Directory.Exists(logDir),
                 geosite_exists = !string.IsNullOrWhiteSpace(geoPath) && File.Exists(geoPath),
                 auto_toggle_udp_with_tun = Cfg.AutoToggleUdpWithTun,
-                tun_udp_allow_delay_ms = Cfg.TunUdpAllowDelayMs
+                tun_udp_allow_delay_ms = Cfg.TunUdpAllowDelayMs,
+                auto_disable_tun_with_apps = Cfg.AutoDisableTunWithApps,
+                tun_conflict_apps = Cfg.TunConflictApps.ToList(),
+                tun_conflict_nic_keywords = Cfg.TunConflictNicKeywords.ToList()
             };
         }
     }
@@ -236,9 +246,40 @@ public class HelperState
     {
         lock (_lock)
         {
-            var tuns = new HashSet<string>(TunInterfaces, StringComparer.OrdinalIgnoreCase);
-            return ConnectedInterfaces.Where(i => !tuns.Contains(i)).ToList();
+            var excluded = new HashSet<string>(TunInterfaces.Concat(ConflictInterfaces), StringComparer.OrdinalIgnoreCase);
+            return ConnectedInterfaces.Where(i => !excluded.Contains(i)).ToList();
         }
+    }
+
+    public void SetConflictTunConfig(bool? enabled, List<string>? apps, List<string>? nicKeywords)
+    {
+        lock (_lock)
+        {
+            if (enabled.HasValue)
+            {
+                Cfg.AutoDisableTunWithApps = enabled.Value;
+                if (!enabled.Value) _conflictTunSuspended = false;
+            }
+            if (apps != null)
+            {
+                Cfg.TunConflictApps = apps
+                    .Select(a => Path.GetFileName((a ?? "").Trim().Trim('"', '\'')))
+                    .Where(a => !string.IsNullOrWhiteSpace(a))
+                    .Select(a => a.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? a.ToLowerInvariant() : a.ToLowerInvariant() + ".exe")
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+            if (nicKeywords != null)
+            {
+                Cfg.TunConflictNicKeywords = nicKeywords
+                    .Select(k => (k ?? "").Trim().ToLowerInvariant())
+                    .Where(k => !string.IsNullOrWhiteSpace(k))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+            SaveConfig();
+        }
+        RefreshInterfacesAndSync();
     }
 
     public List<string> ConsumeFwNotices()
@@ -472,12 +513,24 @@ public class HelperState
         try
         {
             var infos = SystemServices.GetConnectedInterfaceInfos();
-            var kws = Cfg.TunKeywords.ToList();
+            List<string> kws, conflictNicKws, conflictAppsCfg;
+            bool autoConflictEnabled;
+            string v2Dir;
+            lock (_lock)
+            {
+                kws = Cfg.TunKeywords.ToList();
+                conflictNicKws = (Cfg.TunConflictNicKeywords ?? []).ToList();
+                conflictAppsCfg = (Cfg.TunConflictApps ?? []).ToList();
+                autoConflictEnabled = Cfg.AutoDisableTunWithApps;
+                v2Dir = Cfg.V2RayNDir;
+            }
             var connected = infos.Select(i => i.Name).ToList();
-            var tuns = infos.Where(i => SystemServices.IsTunInterface(i, kws)).Select(i => i.Name).ToList();
-            var tunSet = new HashSet<string>(tuns, StringComparer.OrdinalIgnoreCase);
-            var physical = connected.Where(n => !tunSet.Contains(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var conflictNics = infos.Where(i => SystemServices.IsConflictNic(i, conflictNicKws)).Select(i => i.Name).ToList();
+            var tuns = infos.Where(i => SystemServices.IsTunInterface(i, kws, conflictNicKws)).Select(i => i.Name).ToList();
+            var excludedSet = new HashSet<string>(tuns.Concat(conflictNics), StringComparer.OrdinalIgnoreCase);
+            var physical = connected.Where(n => !excludedSet.Contains(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             bool tunNow = tuns.Count > 0;
+            var runningConflictApps = SystemServices.ListRunningConflictApps(conflictAppsCfg);
 
             List<string> nicsToSync = [];
             bool isStartupSync = false;
@@ -489,7 +542,9 @@ public class HelperState
             {
                 ConnectedInterfaces = connected;
                 TunInterfaces = tuns;
+                ConflictInterfaces = conflictNics;
                 TunActive = tunNow;
+                _conflictAppsRunning = runningConflictApps;
 
                 var physSet = new HashSet<string>(physical, StringComparer.OrdinalIgnoreCase);
                 if (!_physicalBaselineInitialized)
@@ -554,7 +609,7 @@ public class HelperState
                 lock (_fwLock)
                 {
                     (addedRules, programs) = SystemServices.SyncNewInterfacesToExistingRules(
-                        nicsToSync, tuns, kws, allowUac: false);
+                        nicsToSync, tuns.Concat(conflictNics), kws.Concat(conflictNicKws), allowUac: false);
                 }
 
                 if (addedRules.Count > 0)
@@ -575,6 +630,66 @@ public class HelperState
             // 3) 开 TUN 稳定满延迟窗口后放行托管 UDP 拦截规则
             if (needPauseUdp)
                 PauseEnabledFwRulesForTun(allowUac: false);
+
+            // 4) 冲突程序（如加速器）联动：启动前为 TUN 则自动暂关，全部退出后恢复开启
+            if (autoConflictEnabled)
+            {
+                bool shouldDisableTun = false;
+                bool shouldRestoreTun = false;
+                lock (_lock)
+                {
+                    if (runningConflictApps.Count > 0)
+                    {
+                        if (!_conflictTunSuspended && (now - _lastConflictActionTick) > 8000)
+                            shouldDisableTun = true;
+                    }
+                    else if (_conflictTunSuspended && (now - _lastConflictActionTick) > 5000)
+                    {
+                        shouldRestoreTun = true;
+                    }
+                }
+
+                if (shouldDisableTun)
+                {
+                    string targetDir = string.IsNullOrWhiteSpace(v2Dir) ? SystemServices.DetectV2RayNDir() : v2Dir;
+                    bool isTunOn = tunNow || SystemServices.ReadV2RayNTunEnabled(targetDir) == true;
+                    if (isTunOn && !string.IsNullOrWhiteSpace(targetDir))
+                    {
+                        var (ok, _) = SystemServices.SetV2RayNTunAndRestart(targetDir, enableTun: false);
+                        if (ok)
+                        {
+                            lock (_lock)
+                            {
+                                _conflictTunSuspended = true;
+                                _lastConflictActionTick = Environment.TickCount64;
+                            }
+                            string appText = string.Join(", ", runningConflictApps);
+                            AddFwNotice(L10n.T(
+                                $"检测到 {appText} 启动，已自动关闭 v2rayN TUN 模式（退出后恢复）",
+                                $"Detected {appText}; auto-disabled v2rayN TUN mode (will restore on exit)"));
+                        }
+                    }
+                }
+                else if (shouldRestoreTun)
+                {
+                    string targetDir = string.IsNullOrWhiteSpace(v2Dir) ? SystemServices.DetectV2RayNDir() : v2Dir;
+                    if (!string.IsNullOrWhiteSpace(targetDir))
+                    {
+                        var (ok, _) = SystemServices.SetV2RayNTunAndRestart(targetDir, enableTun: true);
+                        if (ok)
+                        {
+                            lock (_lock)
+                            {
+                                _conflictTunSuspended = false;
+                                _lastConflictActionTick = Environment.TickCount64;
+                            }
+                            AddFwNotice(L10n.T(
+                                "冲突程序已全部退出，已自动恢复开启 v2rayN TUN 模式",
+                                "All conflict apps exited; auto-restored v2rayN TUN mode"));
+                        }
+                    }
+                }
+            }
 
             SyncMode(forceApply);
         }
@@ -815,7 +930,13 @@ public class HelperState
                 tun_udp_allow_delay_ms = Cfg.TunUdpAllowDelayMs,
                 udp_auto_paused = _autoPausedFwRules.Count > 0,
                 auto_paused_fw_rules = _autoPausedFwRules.ToList(),
-                tun_udp_pending_allow = pendingAllow
+                tun_udp_pending_allow = pendingAllow,
+                auto_disable_tun_with_apps = Cfg.AutoDisableTunWithApps,
+                tun_conflict_apps = Cfg.TunConflictApps.ToList(),
+                tun_conflict_nic_keywords = Cfg.TunConflictNicKeywords.ToList(),
+                conflict_apps_running = _conflictAppsRunning.ToList(),
+                conflict_app_active = _conflictAppsRunning.Count > 0,
+                conflict_tun_suspended = _conflictTunSuspended
             };
         }
     }
@@ -994,6 +1115,21 @@ internal static class Program
                 : null;
             state.SetAutoToggleUdp(enabled, delayMs);
             return Results.Json(new { ok = true, status = state.StatusDto() });
+        });
+        app.MapPost("/api/conflict-tun", async (HttpContext ctx) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<JsonElement>(ctx.Request.Body);
+            bool? enabled = body.TryGetProperty("enabled", out var e) && (e.ValueKind == JsonValueKind.True || e.ValueKind == JsonValueKind.False)
+                ? e.GetBoolean()
+                : null;
+            List<string>? apps = body.TryGetProperty("apps", out var a) && a.ValueKind == JsonValueKind.Array
+                ? a.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x != "").ToList()
+                : null;
+            List<string>? nicKws = body.TryGetProperty("nic_keywords", out var n) && n.ValueKind == JsonValueKind.Array
+                ? n.EnumerateArray().Select(x => x.GetString() ?? "").Where(x => x != "").ToList()
+                : null;
+            state.SetConflictTunConfig(enabled, apps, nicKws);
+            return Results.Json(new { ok = true, status = state.StatusDto(), config = state.ConfigDto() });
         });
         app.MapPut("/api/firewall", async (HttpContext ctx) =>
         {

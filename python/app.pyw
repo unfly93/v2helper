@@ -65,6 +65,9 @@ DEFAULT_CONFIG = {
     "auto_toggle_udp_with_tun": True,
     "tun_udp_allow_delay_ms": 2500,
     "auto_paused_fw_rules": [],
+    "auto_disable_tun_with_apps": True,
+    "tun_conflict_apps": ["uu.exe"],
+    "tun_conflict_nic_keywords": ["uu", "netease", "leigod", "qiyou", "xunyou", "biubiu"],
 }
 
 DEFAULT_CHINA_DOMAINS = [
@@ -386,10 +389,149 @@ def get_connected_interface_infos() -> list[tuple[str, str]]:
     return connected
 
 
-def is_tun_interface(name: str, desc: str, keywords: list[str]) -> bool:
+def is_conflict_nic(name: str, desc: str, exclude_keywords: list[str] | None) -> bool:
+    if not exclude_keywords:
+        return False
     low_name = (name or "").lower()
     low_desc = (desc or "").lower()
-    return any(k in low_name or k in low_desc for k in keywords)
+    return any(k and (k in low_name or k in low_desc) for k in exclude_keywords)
+
+
+def is_tun_interface(name: str, desc: str, keywords: list[str], exclude_keywords: list[str] | None = None) -> bool:
+    if is_conflict_nic(name, desc, exclude_keywords):
+        return False
+    low_name = (name or "").lower()
+    low_desc = (desc or "").lower()
+    return any(k and (k in low_name or k in low_desc) for k in keywords)
+
+
+def normalize_app_name(raw: str) -> str:
+    s = (raw or "").strip().strip('"').strip("'")
+    if not s:
+        return ""
+    s = os.path.basename(s).strip().lower()
+    if not s:
+        return ""
+    if not s.endswith(".exe"):
+        s += ".exe"
+    return s
+
+
+def list_running_conflict_apps(target_apps: list[str]) -> list[str]:
+    targets = {normalize_app_name(a) for a in (target_apps or []) if normalize_app_name(a)}
+    if not targets:
+        return []
+    try:
+        out = subprocess.check_output(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            creationflags=0x08000000,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        )
+        try:
+            text = out.decode("mbcs")
+        except UnicodeDecodeError:
+            text = out.decode("utf-8", errors="ignore")
+    except Exception:
+        return []
+
+    running = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith('"'):
+            continue
+        end = line.find('"', 1)
+        if end <= 1:
+            continue
+        exe = line[1:end].strip().lower()
+        if exe in targets:
+            running.add(exe)
+    return sorted(running)
+
+
+def read_v2rayn_tun_enabled(v2rayn_dir: str):
+    if not v2rayn_dir:
+        return None
+    cfg_path = os.path.join(v2rayn_dir, "guiConfigs", "guiNConfig.json")
+    if not os.path.isfile(cfg_path):
+        return None
+    try:
+        data = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+        tun_obj = data.get("TunModeItem") or data.get("tunModeItem") or {}
+        if "EnableTun" in tun_obj:
+            return bool(tun_obj["EnableTun"])
+        if "enableTun" in tun_obj:
+            return bool(tun_obj["enableTun"])
+    except Exception:
+        pass
+    return None
+
+
+def set_v2rayn_tun_and_restart(v2rayn_dir: str, enable_tun: bool):
+    if not v2rayn_dir or not os.path.isdir(v2rayn_dir):
+        return False, _t("未配置有效的 v2rayN 目录", "Valid v2rayN directory is not configured.")
+    cfg_path = os.path.join(v2rayn_dir, "guiConfigs", "guiNConfig.json")
+    exe_path = os.path.join(v2rayn_dir, "v2rayN.exe")
+    if not os.path.isfile(cfg_path):
+        return False, _t(f"未找到 {cfg_path}", f"Config not found: {cfg_path}")
+    if not os.path.isfile(exe_path):
+        return False, _t(f"未找到 {exe_path}", f"Executable not found: {exe_path}")
+
+    try:
+        # 1. 先尝试优雅关闭 v2rayN，再强制清理，防止退出时回写旧配置
+        subprocess.run(
+            ["taskkill", "/IM", "v2rayN.exe"],
+            creationflags=0x08000000,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        )
+        time.sleep(0.8)
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/IM", "v2rayN.exe"],
+            creationflags=0x08000000,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        )
+
+        # 2. 清理位于 v2rayN 目录下的 sing-box / xray 内核进程，避免虚拟网卡残留
+        norm_dir = os.path.abspath(v2rayn_dir).rstrip("\\/") + os.sep
+        ps_kill = (
+            f"$dir = {_ps_quote(norm_dir)}; "
+            "Get-Process -Name sing-box,xray -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | "
+            "Stop-Process -Force -ErrorAction SilentlyContinue"
+        )
+        try:
+            _run_ps(ps_kill, require_admin=False, timeout=8)
+        except Exception:
+            pass
+
+        time.sleep(0.35)
+
+        # 3. 修改 guiNConfig.json 中的 EnableTun
+        data = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+        if isinstance(data.get("TunModeItem"), dict):
+            tun_obj = data["TunModeItem"]
+        elif isinstance(data.get("tunModeItem"), dict):
+            tun_obj = data["tunModeItem"]
+        else:
+            tun_obj = {}
+            data["TunModeItem"] = tun_obj
+
+        if "enableTun" in tun_obj and "EnableTun" not in tun_obj:
+            tun_obj["enableTun"] = bool(enable_tun)
+        else:
+            tun_obj["EnableTun"] = bool(enable_tun)
+
+        Path(cfg_path).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        # 4. 重新启动 v2rayN
+        subprocess.Popen([exe_path], cwd=v2rayn_dir, close_fds=True)
+        return True, "ok"
+    except Exception as e:
+        return False, str(e)
 
 
 def _run_ps(script: str, require_admin: bool = False, timeout: int = 20):
@@ -680,6 +822,11 @@ class HelperState:
             self.cfg["auto_paused_fw_rules"] = []
         self.cfg["tun_udp_allow_delay_ms"] = max(500, min(15000, int(self.cfg.get("tun_udp_allow_delay_ms", 2500))))
         self.cfg["auto_toggle_udp_with_tun"] = bool(self.cfg.get("auto_toggle_udp_with_tun", True))
+        self.cfg["auto_disable_tun_with_apps"] = bool(self.cfg.get("auto_disable_tun_with_apps", True))
+        if not isinstance(self.cfg.get("tun_conflict_apps"), list):
+            self.cfg["tun_conflict_apps"] = list(DEFAULT_CONFIG["tun_conflict_apps"])
+        if not isinstance(self.cfg.get("tun_conflict_nic_keywords"), list):
+            self.cfg["tun_conflict_nic_keywords"] = list(DEFAULT_CONFIG["tun_conflict_nic_keywords"])
 
         if not self.cfg.get("v2rayn_dir") and not self.cfg.get("log_dir") and not self.cfg.get("geosite_path"):
             detected = detect_v2rayn_dir()
@@ -710,7 +857,11 @@ class HelperState:
         self.manual_paused = False
         self.tun_active = False
         self.tun_interfaces = []
+        self.conflict_interfaces = []
         self.connected_interfaces = []
+        self.conflict_apps_running = []
+        self.conflict_tun_suspended = False
+        self._last_conflict_action_ts = 0.0
         self._last_physical_interfaces = set()
         self._physical_baseline_ready = False
         self._last_sync_sig = ""
@@ -795,6 +946,9 @@ class HelperState:
                 "geosite_exists": bool(geo_path and os.path.isfile(geo_path)),
                 "auto_toggle_udp_with_tun": bool(self.cfg.get("auto_toggle_udp_with_tun", True)),
                 "tun_udp_allow_delay_ms": int(self.cfg.get("tun_udp_allow_delay_ms", 2500)),
+                "auto_disable_tun_with_apps": bool(self.cfg.get("auto_disable_tun_with_apps", True)),
+                "tun_conflict_apps": list(self.cfg.get("tun_conflict_apps", [])),
+                "tun_conflict_nic_keywords": list(self.cfg.get("tun_conflict_nic_keywords", [])),
             }
 
     def pac_url(self):
@@ -805,8 +959,22 @@ class HelperState:
 
     def physical_interfaces(self):
         with self.lock:
-            tuns = set(self.tun_interfaces)
-            return [i for i in self.connected_interfaces if i not in tuns]
+            excluded = set(self.tun_interfaces) | set(self.conflict_interfaces)
+            return [i for i in self.connected_interfaces if i not in excluded]
+
+    def set_conflict_tun_config(self, enabled=None, apps=None, nic_keywords=None):
+        with self.lock:
+            if enabled is not None:
+                self.cfg["auto_disable_tun_with_apps"] = bool(enabled)
+                if not enabled:
+                    self.conflict_tun_suspended = False
+            if apps is not None and isinstance(apps, list):
+                cleaned = list(dict.fromkeys(normalize_app_name(a) for a in apps if normalize_app_name(a)))
+                self.cfg["tun_conflict_apps"] = cleaned
+            if nic_keywords is not None and isinstance(nic_keywords, list):
+                cleaned_kws = list(dict.fromkeys((k or "").strip().lower() for k in nic_keywords if (k or "").strip()))
+                self.cfg["tun_conflict_nic_keywords"] = cleaned_kws
+            self._save_config()
 
     def consume_fw_notices(self):
         with self.lock:
@@ -1062,18 +1230,32 @@ class HelperState:
                 "udp_auto_paused": len(self.auto_paused_fw_rules) > 0,
                 "auto_paused_fw_rules": list(self.auto_paused_fw_rules),
                 "tun_udp_pending_allow": pending_allow,
+                "auto_disable_tun_with_apps": bool(self.cfg.get("auto_disable_tun_with_apps", True)),
+                "tun_conflict_apps": list(self.cfg.get("tun_conflict_apps", [])),
+                "tun_conflict_nic_keywords": list(self.cfg.get("tun_conflict_nic_keywords", [])),
+                "conflict_apps_running": list(self.conflict_apps_running),
+                "conflict_app_active": len(self.conflict_apps_running) > 0,
+                "conflict_tun_suspended": bool(self.conflict_tun_suspended),
             }
 
 
 def tun_monitor_loop(state: HelperState):
-    keywords = [k.lower() for k in state.cfg["tun_keywords"]]
     while not state.stop_event.is_set():
+        with state.lock:
+            keywords = [k.lower() for k in state.cfg.get("tun_keywords", [])]
+            conflict_nic_kws = [k.lower() for k in state.cfg.get("tun_conflict_nic_keywords", [])]
+            conflict_apps_cfg = list(state.cfg.get("tun_conflict_apps", []))
+            auto_conflict_enabled = bool(state.cfg.get("auto_disable_tun_with_apps", True))
+            v2_dir = state.cfg.get("v2rayn_dir", "")
+
         infos = get_connected_interface_infos()
         connected = [name for name, _ in infos]
-        tuns = [name for name, desc in infos if is_tun_interface(name, desc, keywords)]
-        tun_set = set(tuns)
-        physical = [n for n in connected if n not in tun_set]
+        conflict_nics = [name for name, desc in infos if is_conflict_nic(name, desc, conflict_nic_kws)]
+        tuns = [name for name, desc in infos if is_tun_interface(name, desc, keywords, conflict_nic_kws)]
+        excluded_set = set(tuns) | set(conflict_nics)
+        physical = [n for n in connected if n not in excluded_set]
         tun_now = len(tuns) > 0
+        running_conflict_apps = list_running_conflict_apps(conflict_apps_cfg)
 
         nics_to_sync = []
         is_startup_sync = False
@@ -1084,7 +1266,9 @@ def tun_monitor_loop(state: HelperState):
         with state.lock:
             state.connected_interfaces = connected
             state.tun_interfaces = tuns
+            state.conflict_interfaces = conflict_nics
             state.tun_active = tun_now
+            state.conflict_apps_running = running_conflict_apps
 
             if not state._physical_baseline_ready:
                 state._physical_baseline_ready = True
@@ -1134,7 +1318,7 @@ def tun_monitor_loop(state: HelperState):
         if nics_to_sync:
             with state.fw_lock:
                 added_rules, progs = sync_new_interfaces_to_existing_rules(
-                    nics_to_sync, tuns, keywords, allow_uac=False
+                    nics_to_sync, tuns + conflict_nics, keywords + conflict_nic_kws, allow_uac=False
                 )
             if added_rules:
                 nics_text = ", ".join(nics_to_sync)
@@ -1154,6 +1338,44 @@ def tun_monitor_loop(state: HelperState):
         # 3) 开 TUN 稳定满延迟窗口后放行托管 UDP 拦截规则
         if need_pause_udp:
             state.pause_enabled_fw_rules_for_tun(allow_uac=False)
+
+        # 4) 冲突程序（如加速器）联动：启动前为 TUN 则自动暂关，全部退出后恢复开启
+        if auto_conflict_enabled:
+            should_disable_tun = False
+            should_restore_tun = False
+            with state.lock:
+                if running_conflict_apps:
+                    if not state.conflict_tun_suspended and (now - state._last_conflict_action_ts) > 8.0:
+                        should_disable_tun = True
+                elif state.conflict_tun_suspended and (now - state._last_conflict_action_ts) > 5.0:
+                    should_restore_tun = True
+
+            if should_disable_tun:
+                target_dir = v2_dir or detect_v2rayn_dir()
+                is_tun_on = tun_now or (read_v2rayn_tun_enabled(target_dir) is True)
+                if is_tun_on and target_dir:
+                    ok, _ = set_v2rayn_tun_and_restart(target_dir, False)
+                    if ok:
+                        with state.lock:
+                            state.conflict_tun_suspended = True
+                            state._last_conflict_action_ts = time.monotonic()
+                        app_text = ", ".join(running_conflict_apps)
+                        state.add_fw_notice(_t(
+                            f"检测到 {app_text} 启动，已自动关闭 v2rayN TUN 模式（退出后恢复）",
+                            f"Detected {app_text}; auto-disabled v2rayN TUN mode (will restore on exit)",
+                        ))
+            elif should_restore_tun:
+                target_dir = v2_dir or detect_v2rayn_dir()
+                if target_dir:
+                    ok, _ = set_v2rayn_tun_and_restart(target_dir, True)
+                    if ok:
+                        with state.lock:
+                            state.conflict_tun_suspended = False
+                            state._last_conflict_action_ts = time.monotonic()
+                        state.add_fw_notice(_t(
+                            "冲突程序已全部退出，已自动恢复开启 v2rayN TUN 模式",
+                            "All conflict apps exited; auto-restored v2rayN TUN mode",
+                        ))
 
         state.sync_mode()
         state.stop_event.wait(1.0)
@@ -1440,6 +1662,14 @@ def make_handler(state: HelperState, server_ref: list, tray_ref: list):
                 delay_ms = body.get("delay_ms")
                 state.set_auto_toggle_udp(enabled, delay_ms=delay_ms)
                 self._send_json({"ok": True, "status": state.status_dict()})
+                return
+
+            if path == "/api/conflict-tun":
+                enabled = body.get("enabled") if isinstance(body.get("enabled"), bool) else None
+                apps = body.get("apps") if isinstance(body.get("apps"), list) else None
+                nic_kws = body.get("nic_keywords") if isinstance(body.get("nic_keywords"), list) else None
+                state.set_conflict_tun_config(enabled=enabled, apps=apps, nic_keywords=nic_kws)
+                self._send_json({"ok": True, "status": state.status_dict(), "config": state.config_dict()})
                 return
 
             if path == "/api/mode":
