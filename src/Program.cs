@@ -1219,10 +1219,11 @@ internal static class Program
         _ = app.RunAsync();
 
         var menu = new ContextMenuStrip();
-        var openItem = new ToolStripMenuItem(
-            L10n.T("打开控制台 (浏览器)", "Open Console (Browser)"),
+        var nodeSep = new ToolStripSeparator();
+        var tunItem = new ToolStripMenuItem(
+            L10n.T("开启 TUN 模式", "Enable TUN Mode"),
             null,
-            (_, _) => SystemServices.OpenInBrowser(state.UiUrl));
+            (_, _) => _ = Task.Run(() => state.ToggleV2RayNTunManual()));
         var pauseItem = new ToolStripMenuItem(
             L10n.T("暂停 PAC", "Pause PAC"),
             null,
@@ -1231,84 +1232,98 @@ internal static class Program
                 state.ManualPaused = !state.ManualPaused;
                 state.SyncMode(forceApply: true);
             });
-        var tunItem = new ToolStripMenuItem(
-            L10n.T("开启 TUN 模式", "Enable TUN Mode"),
+        var openItem = new ToolStripMenuItem(
+            L10n.T("打开控制台 (浏览器)", "Open Console (Browser)"),
             null,
-            (_, _) => _ = Task.Run(() => state.ToggleV2RayNTunManual()));
-        var nodeMenu = new ToolStripMenuItem(L10n.T("切换节点", "Switch Node"));
-        nodeMenu.DropDownItems.Add(new ToolStripMenuItem(L10n.T("加载中...", "Loading...")) { Enabled = false });
-
-        static string EscMenu(string s) => s.Replace("&", "&&");
-
-        void RebuildNodeMenu()
-        {
-            var oldItems = nodeMenu.DropDownItems.Cast<ToolStripItem>().ToList();
-            nodeMenu.DropDownItems.Clear();
-            foreach (var old in oldItems) old.Dispose();
-
-            var (currentId, nodes) = SystemServices.ListV2RayNNodes(state.ResolveV2RayNDir());
-            if (nodes.Count == 0)
-            {
-                nodeMenu.DropDownItems.Add(new ToolStripMenuItem(L10n.T("未检测到节点", "No nodes found")) { Enabled = false });
-                return;
-            }
-
-            var groups = new List<(string Name, List<V2NodeInfo> Items)>();
-            var groupMap = new Dictionary<string, List<V2NodeInfo>>(StringComparer.OrdinalIgnoreCase);
-            foreach (var n in nodes)
-            {
-                string gname = string.IsNullOrWhiteSpace(n.SubRemarks) ? L10n.T("默认分组", "Default") : n.SubRemarks;
-                if (!groupMap.TryGetValue(gname, out var list))
-                {
-                    list = [];
-                    groupMap[gname] = list;
-                    groups.Add((gname, list));
-                }
-                list.Add(n);
-            }
-
-            ToolStripMenuItem MakeNodeItem(V2NodeInfo n) => new(EscMenu(n.Remarks), null, (_, _) =>
-                _ = Task.Run(() => state.SwitchV2RayNNodeManual(n.IndexId, n.SubId)))
-            {
-                Checked = !string.IsNullOrEmpty(currentId) &&
-                          n.IndexId.Equals(currentId, StringComparison.OrdinalIgnoreCase)
-            };
-
-            if (groups.Count <= 1)
-            {
-                foreach (var n in nodes.Take(50))
-                    nodeMenu.DropDownItems.Add(MakeNodeItem(n));
-                return;
-            }
-
-            foreach (var (gname, items) in groups)
-            {
-                var sub = new ToolStripMenuItem(EscMenu(gname))
-                {
-                    Checked = !string.IsNullOrEmpty(currentId) &&
-                              items.Any(n => n.IndexId.Equals(currentId, StringComparison.OrdinalIgnoreCase))
-                };
-                foreach (var n in items.Take(40))
-                    sub.DropDownItems.Add(MakeNodeItem(n));
-                nodeMenu.DropDownItems.Add(sub);
-            }
-        }
-
-        nodeMenu.DropDownOpening += (_, _) => RebuildNodeMenu();
-        menu.Opening += (_, _) =>
-        {
-            pauseItem.Text = state.ManualPaused
-                ? L10n.T("恢复自动 PAC", "Resume Auto PAC")
-                : L10n.T("暂停 PAC", "Pause PAC");
-            tunItem.Text = state.TunActive
-                ? L10n.T("关闭 TUN 模式", "Disable TUN Mode")
-                : L10n.T("开启 TUN 模式", "Enable TUN Mode");
-        };
+            (_, _) => SystemServices.OpenInBrowser(state.UiUrl));
+        var exitSep = new ToolStripSeparator();
         var exitItem = new ToolStripMenuItem(
             L10n.T("安全退出", "Safe Exit"),
             null,
             (_, _) => ShutdownAll());
-        menu.Items.AddRange([openItem, pauseItem, tunItem, nodeMenu, new ToolStripSeparator(), exitItem]);
+
+        menu.Items.AddRange([nodeSep, tunItem, pauseItem, openItem, exitSep, exitItem]);
+
+        var dynamicNodeItems = new List<ToolStripItem>();
+        static string EscMenu(string s) => s.Replace("&", "&&");
+
+        void RebuildTopLevelNodes()
+        {
+            foreach (var old in dynamicNodeItems)
+            {
+                menu.Items.Remove(old);
+                old.Dispose();
+            }
+            dynamicNodeItems.Clear();
+
+            var (currentId, nodes) = SystemServices.ListV2RayNNodes(state.ResolveV2RayNDir());
+            var toInsert = new List<ToolStripItem>();
+
+            if (nodes.Count == 0)
+            {
+                toInsert.Add(new ToolStripMenuItem(L10n.T("未检测到节点", "No nodes found")) { Enabled = false });
+            }
+            else
+            {
+                var groups = new List<(string Name, List<V2NodeInfo> Items)>();
+                var groupMap = new Dictionary<string, List<V2NodeInfo>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var n in nodes)
+                {
+                    string gname = string.IsNullOrWhiteSpace(n.SubRemarks) ? L10n.T("默认分组", "Default") : n.SubRemarks;
+                    if (!groupMap.TryGetValue(gname, out var list))
+                    {
+                        list = [];
+                        groupMap[gname] = list;
+                        groups.Add((gname, list));
+                    }
+                    list.Add(n);
+                }
+
+                ToolStripMenuItem MakeNodeItem(V2NodeInfo n) => new(EscMenu(n.Remarks), null, (_, _) =>
+                    _ = Task.Run(() => state.SwitchV2RayNNodeManual(n.IndexId, n.SubId)))
+                {
+                    Checked = !string.IsNullOrEmpty(currentId) &&
+                              n.IndexId.Equals(currentId, StringComparison.OrdinalIgnoreCase)
+                };
+
+                if (groups.Count <= 1 || nodes.Count <= 25)
+                {
+                    foreach (var n in nodes.Take(40))
+                        toInsert.Add(MakeNodeItem(n));
+                }
+                else
+                {
+                    foreach (var (gname, items) in groups)
+                    {
+                        var sub = new ToolStripMenuItem(EscMenu(gname))
+                        {
+                            Checked = !string.IsNullOrEmpty(currentId) &&
+                                      items.Any(n => n.IndexId.Equals(currentId, StringComparison.OrdinalIgnoreCase))
+                        };
+                        foreach (var n in items.Take(40))
+                            sub.DropDownItems.Add(MakeNodeItem(n));
+                        toInsert.Add(sub);
+                    }
+                }
+            }
+
+            for (int i = 0; i < toInsert.Count; i++)
+            {
+                menu.Items.Insert(i, toInsert[i]);
+                dynamicNodeItems.Add(toInsert[i]);
+            }
+        }
+
+        menu.Opening += (_, _) =>
+        {
+            RebuildTopLevelNodes();
+            tunItem.Text = state.TunActive
+                ? L10n.T("关闭 TUN 模式", "Disable TUN Mode")
+                : L10n.T("开启 TUN 模式", "Enable TUN Mode");
+            pauseItem.Text = state.ManualPaused
+                ? L10n.T("恢复自动 PAC", "Resume Auto PAC")
+                : L10n.T("暂停 PAC", "Pause PAC");
+        };
 
         tray = new NotifyIcon
         {

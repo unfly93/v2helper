@@ -1990,64 +1990,66 @@ def main():
             threading.Thread(target=_worker, daemon=True).start()
         return _on_click
 
-    def build_node_menu_items():
+    def build_main_menu_items():
         with state.lock:
             v2_dir = state.cfg.get("v2rayn_dir", "") or detect_v2rayn_dir()
+            tun_on = state.tun_active
+            paused = state.manual_paused
+
         current_id, nodes = list_v2rayn_nodes(v2_dir)
+        items = []
         if not nodes:
-            return [pystray.MenuItem(_t("未检测到节点", "No nodes found"), None, enabled=False)]
+            items.append(pystray.MenuItem(_t("未检测到节点", "No nodes found"), None, enabled=False))
+        else:
+            groups = {}
+            for n in nodes:
+                gname = n["sub_remarks"] or _t("默认分组", "Default")
+                groups.setdefault(gname, []).append(n)
 
-        groups = {}
-        for n in nodes:
-            gname = n["sub_remarks"] or _t("默认分组", "Default")
-            groups.setdefault(gname, []).append(n)
-
-        if len(groups) <= 1:
-            return [
-                pystray.MenuItem(
-                    n["remarks"],
-                    make_node_click(n["indexId"], n["subid"]),
-                    checked=(lambda item, nid=n["indexId"], cid=current_id: nid == cid),
-                    radio=True,
-                )
-                for n in nodes[:50]
-            ]
-
-        sub_menus = []
-        for gname, items in groups.items():
-            sub_menus.append(
-                pystray.MenuItem(
-                    gname,
-                    pystray.Menu(*[
+            if len(groups) <= 1 or len(nodes) <= 25:
+                for n in nodes[:40]:
+                    items.append(
                         pystray.MenuItem(
                             n["remarks"],
                             make_node_click(n["indexId"], n["subid"]),
                             checked=(lambda item, nid=n["indexId"], cid=current_id: nid == cid),
                             radio=True,
                         )
-                        for n in items[:40]
-                    ]),
-                )
-            )
-        return sub_menus
+                    )
+            else:
+                for gname, gnodes in groups.items():
+                    items.append(
+                        pystray.MenuItem(
+                            gname,
+                            pystray.Menu(*[
+                                pystray.MenuItem(
+                                    n["remarks"],
+                                    make_node_click(n["indexId"], n["subid"]),
+                                    checked=(lambda item, nid=n["indexId"], cid=current_id: nid == cid),
+                                    radio=True,
+                                )
+                                for n in gnodes[:40]
+                            ]),
+                        )
+                    )
 
-    menu = pystray.Menu(
-        pystray.MenuItem(_t("打开控制台", "Open Console"), on_open, default=True),
-        pystray.MenuItem(
-            lambda item: _t("恢复自动 PAC", "Resume Auto PAC") if state.manual_paused else _t("暂停 PAC", "Pause PAC"),
-            on_toggle_pause,
-        ),
-        pystray.MenuItem(
-            lambda item: _t("关闭 TUN 模式", "Disable TUN Mode") if state.tun_active else _t("开启 TUN 模式", "Enable TUN Mode"),
-            on_toggle_tun,
-        ),
-        pystray.MenuItem(
-            _t("切换节点", "Switch Node"),
-            pystray.Menu(build_node_menu_items),
-        ),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem(_t("安全退出", "Safe Exit"), on_exit),
-    )
+        items.extend([
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                _t("关闭 TUN 模式", "Disable TUN Mode") if tun_on else _t("开启 TUN 模式", "Enable TUN Mode"),
+                on_toggle_tun,
+            ),
+            pystray.MenuItem(
+                _t("恢复自动 PAC", "Resume Auto PAC") if paused else _t("暂停 PAC", "Pause PAC"),
+                on_toggle_pause,
+            ),
+            pystray.MenuItem(_t("打开控制台", "Open Console"), on_open, default=True),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(_t("安全退出", "Safe Exit"), on_exit),
+        ])
+        return items
+
+    menu = pystray.Menu(build_main_menu_items)
     icon = pystray.Icon("v2helper", create_tray_image(), "v2helper", menu)
     tray_ref[0] = icon
 
