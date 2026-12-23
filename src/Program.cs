@@ -100,6 +100,7 @@ public class HelperState
     private List<string> _conflictAppsRunning = [];
     private bool _conflictTunSuspended;
     private long _lastConflictActionTick;
+    private int _v2OpBusy;
     public string CurrentMode { get; private set; } = "INIT";
     public string CurrentLogFile { get; private set; } = "";
 
@@ -280,6 +281,59 @@ public class HelperState
             SaveConfig();
         }
         RefreshInterfacesAndSync();
+    }
+
+    public string ResolveV2RayNDir()
+    {
+        string dir;
+        lock (_lock) dir = Cfg.V2RayNDir;
+        return string.IsNullOrWhiteSpace(dir) ? SystemServices.DetectV2RayNDir() : dir;
+    }
+
+    public (bool Ok, string Message) ToggleV2RayNTunManual()
+    {
+        if (Interlocked.CompareExchange(ref _v2OpBusy, 1, 0) != 0)
+            return (false, L10n.T("正在执行 v2rayN 操作，请稍候", "v2rayN operation is already in progress."));
+        try
+        {
+            string dir = ResolveV2RayNDir();
+            bool targetTun;
+            lock (_lock) targetTun = !TunActive;
+            var (ok, msg) = SystemServices.SetV2RayNTunAndRestart(dir, targetTun);
+            if (ok)
+            {
+                lock (_lock)
+                {
+                    _conflictTunSuspended = false;
+                    _lastConflictActionTick = Environment.TickCount64;
+                }
+            }
+            return (ok, msg);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _v2OpBusy, 0);
+        }
+    }
+
+    public (bool Ok, string Message) SwitchV2RayNNodeManual(string indexId, string subId)
+    {
+        if (Interlocked.CompareExchange(ref _v2OpBusy, 1, 0) != 0)
+            return (false, L10n.T("正在执行 v2rayN 操作，请稍候", "v2rayN operation is already in progress."));
+        try
+        {
+            string dir = ResolveV2RayNDir();
+            var (ok, msg) = SystemServices.SwitchV2RayNNodeAndRestart(dir, indexId, subId);
+            if (ok)
+            {
+                lock (_lock) _lastConflictActionTick = Environment.TickCount64;
+            }
+            return (ok, msg);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _v2OpBusy, 0);
+        }
     }
 
     public List<string> ConsumeFwNotices()
@@ -1177,15 +1231,84 @@ internal static class Program
                 state.ManualPaused = !state.ManualPaused;
                 state.SyncMode(forceApply: true);
             });
+        var tunItem = new ToolStripMenuItem(
+            L10n.T("开启 TUN 模式", "Enable TUN Mode"),
+            null,
+            (_, _) => _ = Task.Run(() => state.ToggleV2RayNTunManual()));
+        var nodeMenu = new ToolStripMenuItem(L10n.T("切换节点", "Switch Node"));
+        nodeMenu.DropDownItems.Add(new ToolStripMenuItem(L10n.T("加载中...", "Loading...")) { Enabled = false });
+
+        static string EscMenu(string s) => s.Replace("&", "&&");
+
+        void RebuildNodeMenu()
+        {
+            var oldItems = nodeMenu.DropDownItems.Cast<ToolStripItem>().ToList();
+            nodeMenu.DropDownItems.Clear();
+            foreach (var old in oldItems) old.Dispose();
+
+            var (currentId, nodes) = SystemServices.ListV2RayNNodes(state.ResolveV2RayNDir());
+            if (nodes.Count == 0)
+            {
+                nodeMenu.DropDownItems.Add(new ToolStripMenuItem(L10n.T("未检测到节点", "No nodes found")) { Enabled = false });
+                return;
+            }
+
+            var groups = new List<(string Name, List<V2NodeInfo> Items)>();
+            var groupMap = new Dictionary<string, List<V2NodeInfo>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var n in nodes)
+            {
+                string gname = string.IsNullOrWhiteSpace(n.SubRemarks) ? L10n.T("默认分组", "Default") : n.SubRemarks;
+                if (!groupMap.TryGetValue(gname, out var list))
+                {
+                    list = [];
+                    groupMap[gname] = list;
+                    groups.Add((gname, list));
+                }
+                list.Add(n);
+            }
+
+            ToolStripMenuItem MakeNodeItem(V2NodeInfo n) => new(EscMenu(n.Remarks), null, (_, _) =>
+                _ = Task.Run(() => state.SwitchV2RayNNodeManual(n.IndexId, n.SubId)))
+            {
+                Checked = !string.IsNullOrEmpty(currentId) &&
+                          n.IndexId.Equals(currentId, StringComparison.OrdinalIgnoreCase)
+            };
+
+            if (groups.Count <= 1)
+            {
+                foreach (var n in nodes.Take(50))
+                    nodeMenu.DropDownItems.Add(MakeNodeItem(n));
+                return;
+            }
+
+            foreach (var (gname, items) in groups)
+            {
+                var sub = new ToolStripMenuItem(EscMenu(gname))
+                {
+                    Checked = !string.IsNullOrEmpty(currentId) &&
+                              items.Any(n => n.IndexId.Equals(currentId, StringComparison.OrdinalIgnoreCase))
+                };
+                foreach (var n in items.Take(40))
+                    sub.DropDownItems.Add(MakeNodeItem(n));
+                nodeMenu.DropDownItems.Add(sub);
+            }
+        }
+
+        nodeMenu.DropDownOpening += (_, _) => RebuildNodeMenu();
         menu.Opening += (_, _) =>
+        {
             pauseItem.Text = state.ManualPaused
                 ? L10n.T("恢复自动 PAC", "Resume Auto PAC")
                 : L10n.T("暂停 PAC", "Pause PAC");
+            tunItem.Text = state.TunActive
+                ? L10n.T("关闭 TUN 模式", "Disable TUN Mode")
+                : L10n.T("开启 TUN 模式", "Enable TUN Mode");
+        };
         var exitItem = new ToolStripMenuItem(
             L10n.T("安全退出", "Safe Exit"),
             null,
             (_, _) => ShutdownAll());
-        menu.Items.AddRange([openItem, pauseItem, new ToolStripSeparator(), exitItem]);
+        menu.Items.AddRange([openItem, pauseItem, tunItem, nodeMenu, new ToolStripSeparator(), exitItem]);
 
         tray = new NotifyIcon
         {

@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using Microsoft.Data.Sqlite;
 using Microsoft.Win32;
 
 namespace V2Helper;
@@ -23,6 +24,14 @@ public record FirewallRuleInfo(
     bool Enabled,
     string Program,
     List<string> Interfaces);
+
+public record V2NodeInfo(
+    string IndexId,
+    string Remarks,
+    string SubId,
+    string SubRemarks,
+    int SubSort,
+    int Sort);
 
 public static class SystemServices
 {
@@ -346,6 +355,187 @@ public static class SystemServices
             File.WriteAllText(cfgPath, root.ToJsonString(opts), new UTF8Encoding(false));
 
             // 4. 重新启动 v2rayN
+            Process.Start(new ProcessStartInfo(exePath)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = v2raynDir
+            });
+
+            return (true, "ok");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    public static (string CurrentIndexId, List<V2NodeInfo> Nodes) ListV2RayNNodes(string v2raynDir)
+    {
+        if (string.IsNullOrWhiteSpace(v2raynDir)) return ("", []);
+        string cfgPath = Path.Combine(v2raynDir, "guiConfigs", "guiNConfig.json");
+        string dbPath = Path.Combine(v2raynDir, "guiConfigs", "guiNDB.db");
+        if (!File.Exists(dbPath)) return ("", []);
+
+        string currentId = "";
+        if (File.Exists(cfgPath))
+        {
+            try
+            {
+                var root = JsonNode.Parse(File.ReadAllText(cfgPath, Encoding.UTF8)) as JsonObject;
+                currentId = (root?["IndexId"] ?? root?["indexId"])?.GetValue<string>()?.Trim() ?? "";
+            }
+            catch { }
+        }
+
+        string tmpDb = Path.Combine(Path.GetTempPath(), $"v2helper_guiNDB_{Environment.ProcessId}.db");
+        try
+        {
+            File.Copy(dbPath, tmpDb, overwrite: true);
+            foreach (var suffix in new[] { "-wal", "-shm" })
+            {
+                try
+                {
+                    if (File.Exists(dbPath + suffix))
+                        File.Copy(dbPath + suffix, tmpDb + suffix, overwrite: true);
+                }
+                catch { }
+            }
+
+            var subs = new Dictionary<string, (string Remarks, int Sort)>(StringComparer.OrdinalIgnoreCase);
+            var nodes = new List<V2NodeInfo>();
+
+            using (var con = new SqliteConnection($"Data Source={tmpDb};Mode=ReadOnly;Pooling=False"))
+            {
+                con.Open();
+
+                try
+                {
+                    using var subCmd = con.CreateCommand();
+                    subCmd.CommandText = "SELECT id, remarks, sort FROM SubItem";
+                    using var sr = subCmd.ExecuteReader();
+                    while (sr.Read())
+                    {
+                        string sid = sr.IsDBNull(0) ? "" : (sr.GetValue(0)?.ToString()?.Trim() ?? "");
+                        string srem = sr.IsDBNull(1) ? "" : (sr.GetValue(1)?.ToString()?.Trim() ?? "");
+                        int ssort = !sr.IsDBNull(2) && int.TryParse(sr.GetValue(2)?.ToString(), out var sv) ? sv : 0;
+                        subs[sid] = (srem, ssort);
+                    }
+                }
+                catch { }
+
+                using var cmd = con.CreateCommand();
+                cmd.CommandText =
+                    "SELECT p.indexId, p.remarks, p.subid, p.address, COALESCE(e.sort, 999999) " +
+                    "FROM ProfileItem p " +
+                    "LEFT JOIN ProfileExItem e ON p.indexId = e.indexId " +
+                    "ORDER BY COALESCE(e.sort, 999999) ASC, p.remarks ASC";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    string idxId = r.IsDBNull(0) ? "" : (r.GetValue(0)?.ToString()?.Trim() ?? "");
+                    if (string.IsNullOrEmpty(idxId)) continue;
+                    string rem = r.IsDBNull(1) ? "" : (r.GetValue(1)?.ToString()?.Trim() ?? "");
+                    string subId = r.IsDBNull(2) ? "" : (r.GetValue(2)?.ToString()?.Trim() ?? "");
+                    string addr = r.IsDBNull(3) ? "" : (r.GetValue(3)?.ToString()?.Trim() ?? "");
+                    int sortVal = !r.IsDBNull(4) && int.TryParse(r.GetValue(4)?.ToString(), out var nv) ? nv : 999999;
+                    string label = !string.IsNullOrEmpty(rem) ? rem : (!string.IsNullOrEmpty(addr) ? addr : idxId);
+                    var (subName, subSort) = subs.TryGetValue(subId, out var s) ? s : ("", 999999);
+                    nodes.Add(new V2NodeInfo(idxId, label, subId, subName, subSort, sortVal));
+                }
+            }
+
+            nodes = nodes
+                .OrderBy(x => x.SubSort)
+                .ThenBy(x => x.Sort)
+                .ThenBy(x => x.Remarks, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            return (currentId, nodes);
+        }
+        catch
+        {
+            return (currentId, []);
+        }
+        finally
+        {
+            foreach (var suffix in new[] { "", "-wal", "-shm" })
+            {
+                try { if (File.Exists(tmpDb + suffix)) File.Delete(tmpDb + suffix); } catch { }
+            }
+        }
+    }
+
+    public static (bool Ok, string Message) SwitchV2RayNNodeAndRestart(string v2raynDir, string indexId, string subId)
+    {
+        if (string.IsNullOrWhiteSpace(v2raynDir) || !Directory.Exists(v2raynDir))
+            return (false, L10n.T("未配置有效的 v2rayN 目录", "Valid v2rayN directory is not configured."));
+
+        string cfgPath = Path.Combine(v2raynDir, "guiConfigs", "guiNConfig.json");
+        string exePath = Path.Combine(v2raynDir, "v2rayN.exe");
+        if (!File.Exists(cfgPath) || !File.Exists(exePath))
+            return (false, L10n.T("未找到 v2rayN 配置或主程序", "v2rayN config or executable not found."));
+
+        try
+        {
+            var v2Procs = Process.GetProcessesByName("v2rayN");
+            foreach (var p in v2Procs)
+            {
+                try { p.CloseMainWindow(); } catch { }
+            }
+            foreach (var p in v2Procs)
+            {
+                try
+                {
+                    if (!p.HasExited && !p.WaitForExit(3000))
+                    {
+                        p.Kill(entireProcessTree: true);
+                        p.WaitForExit(2000);
+                    }
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+
+            string normDir = Path.GetFullPath(v2raynDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            foreach (var coreName in new[] { "sing-box", "xray" })
+            {
+                foreach (var p in Process.GetProcessesByName(coreName))
+                {
+                    try
+                    {
+                        string? modPath = p.MainModule?.FileName;
+                        if (!string.IsNullOrEmpty(modPath) &&
+                            Path.GetFullPath(modPath).StartsWith(normDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            p.Kill(entireProcessTree: true);
+                            p.WaitForExit(1500);
+                        }
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+
+            Thread.Sleep(350);
+
+            var root = JsonNode.Parse(File.ReadAllText(cfgPath, Encoding.UTF8)) as JsonObject
+                       ?? throw new InvalidDataException("Invalid guiNConfig.json");
+
+            if (root.ContainsKey("indexId") && !root.ContainsKey("IndexId"))
+                root["indexId"] = indexId;
+            else
+                root["IndexId"] = indexId;
+
+            if (subId != null)
+            {
+                if (root.ContainsKey("subIndexId") && !root.ContainsKey("SubIndexId"))
+                    root["subIndexId"] = subId;
+                else if (root.ContainsKey("SubIndexId") || !string.IsNullOrEmpty(subId))
+                    root["SubIndexId"] = subId;
+            }
+
+            var opts = new JsonSerializerOptions { WriteIndented = true };
+            File.WriteAllText(cfgPath, root.ToJsonString(opts), new UTF8Encoding(false));
+
             Process.Start(new ProcessStartInfo(exePath)
             {
                 UseShellExecute = true,

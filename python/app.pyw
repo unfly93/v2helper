@@ -9,7 +9,10 @@ import math
 import os
 import queue
 import re
+import shutil
 import signal
+import sqlite3
+import tempfile
 import subprocess
 import sys
 import threading
@@ -528,6 +531,133 @@ def set_v2rayn_tun_and_restart(v2rayn_dir: str, enable_tun: bool):
         Path(cfg_path).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
         # 4. 重新启动 v2rayN
+        subprocess.Popen([exe_path], cwd=v2rayn_dir, close_fds=True)
+        return True, "ok"
+    except Exception as e:
+        return False, str(e)
+
+
+_v2_op_lock = threading.Lock()
+
+
+def list_v2rayn_nodes(v2rayn_dir: str):
+    """只读拷贝 guiNDB.db 扫描节点，返回 (current_index_id, nodes)。"""
+    if not v2rayn_dir:
+        return "", []
+    cfg_path = os.path.join(v2rayn_dir, "guiConfigs", "guiNConfig.json")
+    db_path = os.path.join(v2rayn_dir, "guiConfigs", "guiNDB.db")
+    if not os.path.isfile(db_path):
+        return "", []
+
+    current_id = ""
+    if os.path.isfile(cfg_path):
+        try:
+            cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+            current_id = str(cfg.get("IndexId") or cfg.get("indexId") or "")
+        except Exception:
+            pass
+
+    tmp_db = os.path.join(tempfile.gettempdir(), f"v2helper_guiNDB_{os.getpid()}.db")
+    try:
+        shutil.copy2(db_path, tmp_db)
+        con = sqlite3.connect(tmp_db)
+        try:
+            subs = {}
+            try:
+                for sid, srem, ssort in con.execute("SELECT id, remarks, sort FROM SubItem"):
+                    subs[str(sid or "")] = (str(srem or "").strip(), int(ssort or 0))
+            except Exception:
+                pass
+
+            rows = con.execute(
+                "SELECT p.indexId, p.remarks, p.subid, p.address, COALESCE(e.sort, 999999) "
+                "FROM ProfileItem p "
+                "LEFT JOIN ProfileExItem e ON p.indexId = e.indexId "
+                "ORDER BY COALESCE(e.sort, 999999) ASC, p.remarks ASC"
+            ).fetchall()
+        finally:
+            con.close()
+
+        nodes = []
+        for idx_id, rem, subid, addr, sort_val in rows:
+            idx_s = str(idx_id or "").strip()
+            if not idx_s:
+                continue
+            label = str(rem or "").strip() or str(addr or "").strip() or idx_s
+            sub_s = str(subid or "").strip()
+            sub_name, sub_sort = subs.get(sub_s, ("", 999999))
+            nodes.append({
+                "indexId": idx_s,
+                "remarks": label,
+                "subid": sub_s,
+                "sub_remarks": sub_name,
+                "sub_sort": sub_sort,
+                "sort": int(sort_val or 0),
+            })
+        nodes.sort(key=lambda x: (x["sub_sort"], x["sort"], x["remarks"].lower()))
+        return current_id, nodes
+    except Exception:
+        return current_id, []
+    finally:
+        try:
+            if os.path.exists(tmp_db):
+                os.remove(tmp_db)
+        except Exception:
+            pass
+
+
+def switch_v2rayn_node_and_restart(v2rayn_dir: str, index_id: str, sub_id: str = ""):
+    """安全退出 v2rayN -> 修改 guiNConfig.json 的 IndexId/SubIndexId -> 重启 v2rayN。"""
+    if not v2rayn_dir or not os.path.isdir(v2rayn_dir):
+        return False, _t("未配置有效的 v2rayN 目录", "Valid v2rayN directory is not configured.")
+    cfg_path = os.path.join(v2rayn_dir, "guiConfigs", "guiNConfig.json")
+    exe_path = os.path.join(v2rayn_dir, "v2rayN.exe")
+    if not os.path.isfile(cfg_path) or not os.path.isfile(exe_path):
+        return False, _t("未找到 v2rayN 配置或主程序", "v2rayN config or executable not found.")
+
+    try:
+        subprocess.run(
+            ["taskkill", "/IM", "v2rayN.exe"],
+            creationflags=0x08000000,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        )
+        time.sleep(0.8)
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/IM", "v2rayN.exe"],
+            creationflags=0x08000000,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        )
+
+        norm_dir = os.path.abspath(v2rayn_dir).rstrip("\\/") + os.sep
+        ps_kill = (
+            f"$dir = {_ps_quote(norm_dir)}; "
+            "Get-Process -Name sing-box,xray -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | "
+            "Stop-Process -Force -ErrorAction SilentlyContinue"
+        )
+        try:
+            _run_ps(ps_kill, require_admin=False, timeout=8)
+        except Exception:
+            pass
+
+        time.sleep(0.35)
+
+        data = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+        if "indexId" in data and "IndexId" not in data:
+            data["indexId"] = index_id
+        else:
+            data["IndexId"] = index_id
+        if sub_id is not None:
+            if "subIndexId" in data and "SubIndexId" not in data:
+                data["subIndexId"] = sub_id
+            elif "SubIndexId" in data or sub_id:
+                data["SubIndexId"] = sub_id
+
+        Path(cfg_path).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         subprocess.Popen([exe_path], cwd=v2rayn_dir, close_fds=True)
         return True, "ok"
     except Exception as e:
@@ -1825,11 +1955,95 @@ def main():
     def on_exit(icon, item):
         shutdown_all(state, httpd, icon)
 
+    def on_toggle_tun(icon, item):
+        def _worker():
+            if not _v2_op_lock.acquire(blocking=False):
+                return
+            try:
+                with state.lock:
+                    v2_dir = state.cfg.get("v2rayn_dir", "") or detect_v2rayn_dir()
+                    target_tun = not state.tun_active
+                if not v2_dir:
+                    return
+                ok, _ = set_v2rayn_tun_and_restart(v2_dir, target_tun)
+                if ok:
+                    with state.lock:
+                        state.conflict_tun_suspended = False
+                        state._last_conflict_action_ts = time.monotonic()
+            finally:
+                _v2_op_lock.release()
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def make_node_click(idx_id: str, sub_id: str):
+        def _on_click(icon, item):
+            def _worker():
+                if not _v2_op_lock.acquire(blocking=False):
+                    return
+                try:
+                    with state.lock:
+                        v2_dir = state.cfg.get("v2rayn_dir", "") or detect_v2rayn_dir()
+                    if not v2_dir:
+                        return
+                    switch_v2rayn_node_and_restart(v2_dir, idx_id, sub_id)
+                finally:
+                    _v2_op_lock.release()
+            threading.Thread(target=_worker, daemon=True).start()
+        return _on_click
+
+    def build_node_menu_items():
+        with state.lock:
+            v2_dir = state.cfg.get("v2rayn_dir", "") or detect_v2rayn_dir()
+        current_id, nodes = list_v2rayn_nodes(v2_dir)
+        if not nodes:
+            return [pystray.MenuItem(_t("未检测到节点", "No nodes found"), None, enabled=False)]
+
+        groups = {}
+        for n in nodes:
+            gname = n["sub_remarks"] or _t("默认分组", "Default")
+            groups.setdefault(gname, []).append(n)
+
+        if len(groups) <= 1:
+            return [
+                pystray.MenuItem(
+                    n["remarks"],
+                    make_node_click(n["indexId"], n["subid"]),
+                    checked=(lambda item, nid=n["indexId"], cid=current_id: nid == cid),
+                    radio=True,
+                )
+                for n in nodes[:50]
+            ]
+
+        sub_menus = []
+        for gname, items in groups.items():
+            sub_menus.append(
+                pystray.MenuItem(
+                    gname,
+                    pystray.Menu(*[
+                        pystray.MenuItem(
+                            n["remarks"],
+                            make_node_click(n["indexId"], n["subid"]),
+                            checked=(lambda item, nid=n["indexId"], cid=current_id: nid == cid),
+                            radio=True,
+                        )
+                        for n in items[:40]
+                    ]),
+                )
+            )
+        return sub_menus
+
     menu = pystray.Menu(
         pystray.MenuItem(_t("打开控制台", "Open Console"), on_open, default=True),
         pystray.MenuItem(
             lambda item: _t("恢复自动 PAC", "Resume Auto PAC") if state.manual_paused else _t("暂停 PAC", "Pause PAC"),
             on_toggle_pause,
+        ),
+        pystray.MenuItem(
+            lambda item: _t("关闭 TUN 模式", "Disable TUN Mode") if state.tun_active else _t("开启 TUN 模式", "Enable TUN Mode"),
+            on_toggle_tun,
+        ),
+        pystray.MenuItem(
+            _t("切换节点", "Switch Node"),
+            pystray.Menu(build_node_menu_items),
         ),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(_t("安全退出", "Safe Exit"), on_exit),
