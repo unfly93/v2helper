@@ -1240,7 +1240,7 @@ internal static class Program
 
         var menu = new ContextMenuStrip();
         var nodeSep = new ToolStripSeparator();
-        var routingMenu = new ToolStripMenuItem(L10n.T("路由规则", "Routing"));
+        var routingSep = new ToolStripSeparator();
         var tunItem = new ToolStripMenuItem(
             L10n.T("开启 TUN 模式", "Enable TUN Mode"),
             null,
@@ -1263,7 +1263,7 @@ internal static class Program
             null,
             (_, _) => ShutdownAll());
 
-        menu.Items.AddRange([nodeSep, routingMenu, tunItem, pauseItem, openItem, exitSep, exitItem]);
+        menu.Items.AddRange([nodeSep, routingSep, tunItem, pauseItem, openItem, exitSep, exitItem]);
 
         var dynamicNodeItems = new List<ToolStripItem>();
         static string EscMenu(string s) => s.Replace("&", "&&");
@@ -1335,26 +1335,26 @@ internal static class Program
             }
         }
 
+        var dynamicRoutingItems = new List<ToolStripItem>();
+
         void RebuildRoutingMenu()
         {
-            var oldItems = routingMenu.DropDownItems.Cast<ToolStripItem>().ToList();
-            routingMenu.DropDownItems.Clear();
-            foreach (var old in oldItems) old.Dispose();
+            foreach (var old in dynamicRoutingItems)
+            {
+                menu.Items.Remove(old);
+                old.Dispose();
+            }
+            dynamicRoutingItems.Clear();
 
+            int insertIdx = menu.Items.IndexOf(nodeSep) + 1;
             var (currentRoutingId, routings) = SystemServices.ListV2RayNRoutings(state.ResolveV2RayNDir());
             if (routings.Count == 0)
             {
-                routingMenu.Text = L10n.T("路由规则", "Routing");
-                routingMenu.DropDownItems.Add(new ToolStripMenuItem(L10n.T("未检测到路由规则", "No routing rules found")) { Enabled = false });
+                var emptyItem = new ToolStripMenuItem(L10n.T("未检测到路由规则", "No routing rules found")) { Enabled = false };
+                menu.Items.Insert(insertIdx, emptyItem);
+                dynamicRoutingItems.Add(emptyItem);
                 return;
             }
-
-            var active = routings.FirstOrDefault(r =>
-                !string.IsNullOrEmpty(currentRoutingId) &&
-                r.Id.Equals(currentRoutingId, StringComparison.OrdinalIgnoreCase));
-            routingMenu.Text = active != null
-                ? EscMenu($"{L10n.T("路由规则", "Routing")}: {active.Remarks}")
-                : L10n.T("路由规则", "Routing");
 
             foreach (var r in routings)
             {
@@ -1364,7 +1364,8 @@ internal static class Program
                     Checked = !string.IsNullOrEmpty(currentRoutingId) &&
                               r.Id.Equals(currentRoutingId, StringComparison.OrdinalIgnoreCase)
                 };
-                routingMenu.DropDownItems.Add(rItem);
+                menu.Items.Insert(insertIdx++, rItem);
+                dynamicRoutingItems.Add(rItem);
             }
         }
 
