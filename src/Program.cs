@@ -336,6 +336,26 @@ public class HelperState
         }
     }
 
+    public (bool Ok, string Message) SwitchV2RayNRoutingManual(string routingId)
+    {
+        if (Interlocked.CompareExchange(ref _v2OpBusy, 1, 0) != 0)
+            return (false, L10n.T("正在执行 v2rayN 操作，请稍候", "v2rayN operation is already in progress."));
+        try
+        {
+            string dir = ResolveV2RayNDir();
+            var (ok, msg) = SystemServices.SwitchV2RayNRoutingAndRestart(dir, routingId);
+            if (ok)
+            {
+                lock (_lock) _lastConflictActionTick = Environment.TickCount64;
+            }
+            return (ok, msg);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _v2OpBusy, 0);
+        }
+    }
+
     public List<string> ConsumeFwNotices()
     {
         lock (_lock)
@@ -1220,6 +1240,7 @@ internal static class Program
 
         var menu = new ContextMenuStrip();
         var nodeSep = new ToolStripSeparator();
+        var routingMenu = new ToolStripMenuItem(L10n.T("路由规则", "Routing"));
         var tunItem = new ToolStripMenuItem(
             L10n.T("开启 TUN 模式", "Enable TUN Mode"),
             null,
@@ -1242,7 +1263,7 @@ internal static class Program
             null,
             (_, _) => ShutdownAll());
 
-        menu.Items.AddRange([nodeSep, tunItem, pauseItem, openItem, exitSep, exitItem]);
+        menu.Items.AddRange([nodeSep, routingMenu, tunItem, pauseItem, openItem, exitSep, exitItem]);
 
         var dynamicNodeItems = new List<ToolStripItem>();
         static string EscMenu(string s) => s.Replace("&", "&&");
@@ -1314,9 +1335,43 @@ internal static class Program
             }
         }
 
+        void RebuildRoutingMenu()
+        {
+            var oldItems = routingMenu.DropDownItems.Cast<ToolStripItem>().ToList();
+            routingMenu.DropDownItems.Clear();
+            foreach (var old in oldItems) old.Dispose();
+
+            var (currentRoutingId, routings) = SystemServices.ListV2RayNRoutings(state.ResolveV2RayNDir());
+            if (routings.Count == 0)
+            {
+                routingMenu.Text = L10n.T("路由规则", "Routing");
+                routingMenu.DropDownItems.Add(new ToolStripMenuItem(L10n.T("未检测到路由规则", "No routing rules found")) { Enabled = false });
+                return;
+            }
+
+            var active = routings.FirstOrDefault(r =>
+                !string.IsNullOrEmpty(currentRoutingId) &&
+                r.Id.Equals(currentRoutingId, StringComparison.OrdinalIgnoreCase));
+            routingMenu.Text = active != null
+                ? EscMenu($"{L10n.T("路由规则", "Routing")}: {active.Remarks}")
+                : L10n.T("路由规则", "Routing");
+
+            foreach (var r in routings)
+            {
+                var rItem = new ToolStripMenuItem(EscMenu(r.Remarks), null, (_, _) =>
+                    _ = Task.Run(() => state.SwitchV2RayNRoutingManual(r.Id)))
+                {
+                    Checked = !string.IsNullOrEmpty(currentRoutingId) &&
+                              r.Id.Equals(currentRoutingId, StringComparison.OrdinalIgnoreCase)
+                };
+                routingMenu.DropDownItems.Add(rItem);
+            }
+        }
+
         menu.Opening += (_, _) =>
         {
             RebuildTopLevelNodes();
+            RebuildRoutingMenu();
             tunItem.Text = state.TunActive
                 ? L10n.T("关闭 TUN 模式", "Disable TUN Mode")
                 : L10n.T("开启 TUN 模式", "Enable TUN Mode");

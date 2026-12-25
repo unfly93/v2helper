@@ -33,6 +33,12 @@ public record V2NodeInfo(
     int SubSort,
     int Sort);
 
+public record V2RoutingInfo(
+    string Id,
+    string Remarks,
+    int Sort,
+    bool IsActive);
+
 public static class SystemServices
 {
     public const string FwPrefix = "V2Helper_NoPhysUDP_";
@@ -535,6 +541,191 @@ public static class SystemServices
 
             var opts = new JsonSerializerOptions { WriteIndented = true };
             File.WriteAllText(cfgPath, root.ToJsonString(opts), new UTF8Encoding(false));
+
+            Process.Start(new ProcessStartInfo(exePath)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = v2raynDir
+            });
+
+            return (true, "ok");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    public static (string CurrentRoutingId, List<V2RoutingInfo> Routings) ListV2RayNRoutings(string v2raynDir)
+    {
+        if (string.IsNullOrWhiteSpace(v2raynDir)) return ("", []);
+        string cfgPath = Path.Combine(v2raynDir, "guiConfigs", "guiNConfig.json");
+        string dbPath = Path.Combine(v2raynDir, "guiConfigs", "guiNDB.db");
+        if (!File.Exists(dbPath)) return ("", []);
+
+        string fallbackId = "";
+        if (File.Exists(cfgPath))
+        {
+            try
+            {
+                var root = JsonNode.Parse(File.ReadAllText(cfgPath, Encoding.UTF8)) as JsonObject;
+                var rb = (root?["RoutingBasicItem"] ?? root?["routingBasicItem"]) as JsonObject;
+                fallbackId = (rb?["RoutingIndexId"] ?? rb?["routingIndexId"])?.GetValue<string>()?.Trim() ?? "";
+            }
+            catch { }
+        }
+
+        string tmpDb = Path.Combine(Path.GetTempPath(), $"v2helper_guiNDB_routing_{Environment.ProcessId}.db");
+        try
+        {
+            File.Copy(dbPath, tmpDb, overwrite: true);
+            foreach (var suffix in new[] { "-wal", "-shm" })
+            {
+                try
+                {
+                    if (File.Exists(dbPath + suffix))
+                        File.Copy(dbPath + suffix, tmpDb + suffix, overwrite: true);
+                }
+                catch { }
+            }
+
+            var rawList = new List<(V2RoutingInfo Info, bool Enabled)>();
+            using (var con = new SqliteConnection($"Data Source={tmpDb};Mode=ReadOnly;Pooling=False"))
+            {
+                con.Open();
+                using var cmd = con.CreateCommand();
+                cmd.CommandText =
+                    "SELECT id, remarks, COALESCE(sort, 999999), COALESCE(IsActive, 0), COALESCE(enabled, 1) " +
+                    "FROM RoutingItem " +
+                    "WHERE COALESCE(locked, 0) = 0 " +
+                    "ORDER BY COALESCE(sort, 999999) ASC, remarks ASC";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    string id = r.IsDBNull(0) ? "" : (r.GetValue(0)?.ToString()?.Trim() ?? "");
+                    if (string.IsNullOrEmpty(id)) continue;
+                    string rem = r.IsDBNull(1) ? "" : (r.GetValue(1)?.ToString()?.Trim() ?? "");
+                    if (rem.Equals("locked", StringComparison.OrdinalIgnoreCase)) continue;
+                    int sortVal = !r.IsDBNull(2) && int.TryParse(r.GetValue(2)?.ToString(), out var sv) ? sv : 999999;
+                    bool isActive = !r.IsDBNull(3) && int.TryParse(r.GetValue(3)?.ToString(), out var av) && av != 0;
+                    bool enabled = r.IsDBNull(4) || !int.TryParse(r.GetValue(4)?.ToString(), out var ev) || ev != 0;
+                    string label = string.IsNullOrEmpty(rem) ? id : rem;
+                    rawList.Add((new V2RoutingInfo(id, label, sortVal, isActive), enabled));
+                }
+            }
+
+            var enabledOnly = rawList.Where(x => x.Enabled).Select(x => x.Info).ToList();
+            var list = enabledOnly.Count > 0 ? enabledOnly : rawList.Select(x => x.Info).ToList();
+            string currentId = list.FirstOrDefault(x => x.IsActive)?.Id ?? fallbackId;
+            return (currentId, list);
+        }
+        catch
+        {
+            return (fallbackId, []);
+        }
+        finally
+        {
+            foreach (var suffix in new[] { "", "-wal", "-shm" })
+            {
+                try { if (File.Exists(tmpDb + suffix)) File.Delete(tmpDb + suffix); } catch { }
+            }
+        }
+    }
+
+    public static (bool Ok, string Message) SwitchV2RayNRoutingAndRestart(string v2raynDir, string routingId)
+    {
+        if (string.IsNullOrWhiteSpace(v2raynDir) || !Directory.Exists(v2raynDir))
+            return (false, L10n.T("未配置有效的 v2rayN 目录", "Valid v2rayN directory is not configured."));
+
+        string dbPath = Path.Combine(v2raynDir, "guiConfigs", "guiNDB.db");
+        string cfgPath = Path.Combine(v2raynDir, "guiConfigs", "guiNConfig.json");
+        string exePath = Path.Combine(v2raynDir, "v2rayN.exe");
+        if (!File.Exists(dbPath) || !File.Exists(exePath))
+            return (false, L10n.T("未找到 v2rayN 数据库或主程序", "v2rayN database or executable not found."));
+
+        try
+        {
+            var v2Procs = Process.GetProcessesByName("v2rayN");
+            foreach (var p in v2Procs)
+            {
+                try { p.CloseMainWindow(); } catch { }
+            }
+            foreach (var p in v2Procs)
+            {
+                try
+                {
+                    if (!p.HasExited && !p.WaitForExit(3000))
+                    {
+                        p.Kill(entireProcessTree: true);
+                        p.WaitForExit(2000);
+                    }
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+
+            string normDir = Path.GetFullPath(v2raynDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            foreach (var coreName in new[] { "sing-box", "xray" })
+            {
+                foreach (var p in Process.GetProcessesByName(coreName))
+                {
+                    try
+                    {
+                        string? modPath = p.MainModule?.FileName;
+                        if (!string.IsNullOrEmpty(modPath) &&
+                            Path.GetFullPath(modPath).StartsWith(normDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            p.Kill(entireProcessTree: true);
+                            p.WaitForExit(1500);
+                        }
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+
+            Thread.Sleep(350);
+
+            using (var con = new SqliteConnection($"Data Source={dbPath};Pooling=False"))
+            {
+                con.Open();
+                using var tx = con.BeginTransaction();
+                using (var clearCmd = con.CreateCommand())
+                {
+                    clearCmd.Transaction = tx;
+                    clearCmd.CommandText = "UPDATE RoutingItem SET IsActive = 0 WHERE COALESCE(locked, 0) = 0";
+                    clearCmd.ExecuteNonQuery();
+                }
+                using (var setCmd = con.CreateCommand())
+                {
+                    setCmd.Transaction = tx;
+                    setCmd.CommandText = "UPDATE RoutingItem SET IsActive = 1 WHERE id = $id";
+                    setCmd.Parameters.AddWithValue("$id", routingId);
+                    setCmd.ExecuteNonQuery();
+                }
+                tx.Commit();
+            }
+
+            if (File.Exists(cfgPath))
+            {
+                try
+                {
+                    var root = JsonNode.Parse(File.ReadAllText(cfgPath, Encoding.UTF8)) as JsonObject;
+                    var rb = (root?["RoutingBasicItem"] ?? root?["routingBasicItem"]) as JsonObject;
+                    if (rb != null)
+                    {
+                        string? key = rb.ContainsKey("RoutingIndexId") ? "RoutingIndexId"
+                                    : (rb.ContainsKey("routingIndexId") ? "routingIndexId" : null);
+                        if (key != null && !string.IsNullOrWhiteSpace(rb[key]?.GetValue<string>()))
+                        {
+                            rb[key] = routingId;
+                            var opts = new JsonSerializerOptions { WriteIndented = true };
+                            File.WriteAllText(cfgPath, root!.ToJsonString(opts), new UTF8Encoding(false));
+                        }
+                    }
+                }
+                catch { }
+            }
 
             Process.Start(new ProcessStartInfo(exePath)
             {

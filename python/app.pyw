@@ -664,6 +664,145 @@ def switch_v2rayn_node_and_restart(v2rayn_dir: str, index_id: str, sub_id: str =
         return False, str(e)
 
 
+def list_v2rayn_routings(v2rayn_dir: str):
+    """只读拷贝 guiNDB.db 扫描路由规则，返回 (current_routing_id, routings)。"""
+    if not v2rayn_dir:
+        return "", []
+    cfg_path = os.path.join(v2rayn_dir, "guiConfigs", "guiNConfig.json")
+    db_path = os.path.join(v2rayn_dir, "guiConfigs", "guiNDB.db")
+    if not os.path.isfile(db_path):
+        return "", []
+
+    fallback_id = ""
+    if os.path.isfile(cfg_path):
+        try:
+            cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+            rb = cfg.get("RoutingBasicItem") or cfg.get("routingBasicItem") or {}
+            fallback_id = str(rb.get("RoutingIndexId") or rb.get("routingIndexId") or "").strip()
+        except Exception:
+            pass
+
+    tmp_db = os.path.join(tempfile.gettempdir(), f"v2helper_guiNDB_routing_{os.getpid()}.db")
+    try:
+        shutil.copy2(db_path, tmp_db)
+        for suffix in ("-wal", "-shm"):
+            if os.path.isfile(db_path + suffix):
+                try:
+                    shutil.copy2(db_path + suffix, tmp_db + suffix)
+                except Exception:
+                    pass
+
+        con = sqlite3.connect(tmp_db)
+        try:
+            rows = con.execute(
+                "SELECT id, remarks, COALESCE(sort, 999999), COALESCE(IsActive, 0), COALESCE(enabled, 1) "
+                "FROM RoutingItem "
+                "WHERE COALESCE(locked, 0) = 0 "
+                "ORDER BY COALESCE(sort, 999999) ASC, remarks ASC"
+            ).fetchall()
+        finally:
+            con.close()
+
+        raw_list = []
+        for rid, rem, sort_val, is_active, enabled in rows:
+            rid_s = str(rid or "").strip()
+            if not rid_s:
+                continue
+            rem_s = str(rem or "").strip()
+            if rem_s.lower() == "locked":
+                continue
+            item = {
+                "id": rid_s,
+                "remarks": rem_s or rid_s,
+                "sort": int(sort_val or 999999),
+                "is_active": bool(int(is_active or 0)),
+            }
+            raw_list.append((item, bool(int(enabled if enabled is not None else 1))))
+
+        enabled_only = [it for it, en in raw_list if en]
+        routings = enabled_only if enabled_only else [it for it, _ in raw_list]
+        current_id = next((r["id"] for r in routings if r["is_active"]), fallback_id)
+        return current_id, routings
+    except Exception:
+        return fallback_id, []
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                if os.path.exists(tmp_db + suffix):
+                    os.remove(tmp_db + suffix)
+            except Exception:
+                pass
+
+
+def switch_v2rayn_routing_and_restart(v2rayn_dir: str, routing_id: str):
+    """安全退出 v2rayN -> 更新 guiNDB.db RoutingItem.IsActive -> 重启 v2rayN。"""
+    if not v2rayn_dir or not os.path.isdir(v2rayn_dir):
+        return False, _t("未配置有效的 v2rayN 目录", "Valid v2rayN directory is not configured.")
+    db_path = os.path.join(v2rayn_dir, "guiConfigs", "guiNDB.db")
+    cfg_path = os.path.join(v2rayn_dir, "guiConfigs", "guiNConfig.json")
+    exe_path = os.path.join(v2rayn_dir, "v2rayN.exe")
+    if not os.path.isfile(db_path) or not os.path.isfile(exe_path):
+        return False, _t("未找到 v2rayN 数据库或主程序", "v2rayN database or executable not found.")
+
+    try:
+        subprocess.run(
+            ["taskkill", "/IM", "v2rayN.exe"],
+            creationflags=0x08000000,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        )
+        time.sleep(0.8)
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/IM", "v2rayN.exe"],
+            creationflags=0x08000000,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+        )
+
+        norm_dir = os.path.abspath(v2rayn_dir).rstrip("\\/") + os.sep
+        ps_kill = (
+            f"$dir = {_ps_quote(norm_dir)}; "
+            "Get-Process -Name sing-box,xray -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } | "
+            "Stop-Process -Force -ErrorAction SilentlyContinue"
+        )
+        try:
+            _run_ps(ps_kill, require_admin=False, timeout=8)
+        except Exception:
+            pass
+
+        time.sleep(0.35)
+
+        con = sqlite3.connect(db_path)
+        try:
+            with con:
+                con.execute("UPDATE RoutingItem SET IsActive = 0 WHERE COALESCE(locked, 0) = 0")
+                con.execute("UPDATE RoutingItem SET IsActive = 1 WHERE id = ?", (routing_id,))
+        finally:
+            con.close()
+
+        if os.path.isfile(cfg_path):
+            try:
+                data = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+                rb = data.get("RoutingBasicItem") if isinstance(data.get("RoutingBasicItem"), dict) else (
+                    data.get("routingBasicItem") if isinstance(data.get("routingBasicItem"), dict) else None
+                )
+                if rb is not None:
+                    key = "RoutingIndexId" if "RoutingIndexId" in rb else ("routingIndexId" if "routingIndexId" in rb else None)
+                    if key and rb.get(key):
+                        rb[key] = routing_id
+                        Path(cfg_path).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+
+        subprocess.Popen([exe_path], cwd=v2rayn_dir, close_fds=True)
+        return True, "ok"
+    except Exception as e:
+        return False, str(e)
+
+
 def _run_ps(script: str, require_admin: bool = False, timeout: int = 20):
     wrapped = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;\n" + script
     encoded = base64.b64encode(wrapped.encode("utf-16le")).decode("ascii")
@@ -1990,6 +2129,25 @@ def main():
             threading.Thread(target=_worker, daemon=True).start()
         return _on_click
 
+    def make_routing_click(routing_id: str):
+        def _on_click(icon, item):
+            def _worker():
+                if not _v2_op_lock.acquire(blocking=False):
+                    return
+                try:
+                    with state.lock:
+                        v2_dir = state.cfg.get("v2rayn_dir", "") or detect_v2rayn_dir()
+                    if not v2_dir:
+                        return
+                    ok, _ = switch_v2rayn_routing_and_restart(v2_dir, routing_id)
+                    if ok:
+                        with state.lock:
+                            state._last_conflict_action_ts = time.monotonic()
+                finally:
+                    _v2_op_lock.release()
+            threading.Thread(target=_worker, daemon=True).start()
+        return _on_click
+
     def build_main_menu_items():
         with state.lock:
             v2_dir = state.cfg.get("v2rayn_dir", "") or detect_v2rayn_dir()
@@ -2033,8 +2191,29 @@ def main():
                         )
                     )
 
+        cur_routing_id, routings = list_v2rayn_routings(v2_dir)
+        active_routing = next((r for r in routings if r["id"] == cur_routing_id), None)
+        routing_title = (
+            f"{_t('路由规则', 'Routing')}: {active_routing['remarks']}"
+            if active_routing
+            else _t("路由规则", "Routing")
+        )
+        if not routings:
+            routing_sub_items = [pystray.MenuItem(_t("未检测到路由规则", "No routing rules found"), None, enabled=False)]
+        else:
+            routing_sub_items = [
+                pystray.MenuItem(
+                    r["remarks"],
+                    make_routing_click(r["id"]),
+                    checked=(lambda item, rid=r["id"], cid=cur_routing_id: rid == cid),
+                    radio=True,
+                )
+                for r in routings
+            ]
+
         items.extend([
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem(routing_title, pystray.Menu(*routing_sub_items)),
             pystray.MenuItem(
                 _t("关闭 TUN 模式", "Disable TUN Mode") if tun_on else _t("开启 TUN 模式", "Enable TUN Mode"),
                 on_toggle_tun,
