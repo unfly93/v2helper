@@ -1379,6 +1379,8 @@ internal static class Program
                 ? L10n.T("恢复自动 PAC", "Resume Auto PAC")
                 : L10n.T("暂停 PAC", "Pause PAC");
         };
+        RebuildTopLevelNodes();
+        RebuildRoutingMenu();
 
         tray = new NotifyIcon
         {
