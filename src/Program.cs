@@ -42,6 +42,7 @@ public class AppConfig
     [JsonPropertyName("auto_disable_tun_with_apps")] public bool AutoDisableTunWithApps { get; set; } = true;
     [JsonPropertyName("tun_conflict_apps")] public List<string> TunConflictApps { get; set; } = ["uu.exe"];
     [JsonPropertyName("tun_conflict_nic_keywords")] public List<string> TunConflictNicKeywords { get; set; } = ["uu", "netease", "leigod", "qiyou", "xunyou", "biubiu"];
+    [JsonPropertyName("xray_stats_url")] public string XrayStatsUrl { get; set; } = "";
 }
 
 public class RulesData
@@ -56,7 +57,21 @@ public record LogEntry(
     [property: JsonPropertyName("host")] string Host,
     [property: JsonPropertyName("port")] string Port,
     [property: JsonPropertyName("inbound")] string Inbound,
-    [property: JsonPropertyName("outbound")] string Outbound);
+    [property: JsonPropertyName("outbound")] string Outbound,
+    [property: JsonPropertyName("raw")] string Raw = "",
+    [property: JsonPropertyName("parsed")] bool Parsed = true,
+    [property: JsonPropertyName("level")] string Level = "info",
+    [property: JsonPropertyName("source")] string Source = "");
+
+public record LogStreamEvent(string EventType, LogEntry? Entry = null, string? File = null);
+
+public record LogFileInfo(
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("size")] long Size,
+    [property: JsonPropertyName("updated_at_ms")] long UpdatedAtMs,
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("is_today")] bool IsToday,
+    [property: JsonPropertyName("is_active")] bool IsActive);
 
 public class HelperState
 {
@@ -101,8 +116,17 @@ public class HelperState
     private bool _conflictTunSuspended;
     private long _lastConflictActionTick;
     private int _v2OpBusy;
+    private static readonly Regex LogDateTokenRegex = new(@"\d{4}-\d{2}-\d{2}", RegexOptions.Compiled);
+
+    public LogAlertService AlertService { get; } = new();
+    public LatencyProbeService LatencyProbe { get; } = new();
+    public XrayStatsService XrayStats { get; } = new();
+
     public string CurrentMode { get; private set; } = "INIT";
     public string CurrentLogFile { get; private set; } = "";
+    public long CurrentLogUpdatedAtMs { get; private set; }
+    private string _selectedLogFile = "";
+    private int _logSwitchVersion;
 
     private HashSet<string> _lastPhysicalInterfaces = new(StringComparer.OrdinalIgnoreCase);
     private bool _physicalBaselineInitialized;
@@ -114,8 +138,15 @@ public class HelperState
     private readonly List<string> _pendingFwNotices = [];
 
     private readonly Queue<LogEntry> _logs = new();
-    private readonly ConcurrentDictionary<Guid, Channel<LogEntry>> _subscribers = new();
+    private readonly ConcurrentDictionary<Guid, Channel<LogStreamEvent>> _subscribers = new();
     public CancellationTokenSource Cts { get; } = new();
+
+    private string _v2RoutingRemarks = "";
+    private List<string> _v2ExtProxy = [];
+    private List<string> _v2ExtDirect = [];
+    private List<string> _v2ManagedProxy = [];
+    private List<string> _v2ManagedDirect = [];
+    private string _lastGuiDbSig = "";
 
     public string UiUrl => $"http://{Cfg.ListenHost}:{Cfg.ListenPort}/";
     public string PacUrl => $"http://{Cfg.ListenHost}:{Cfg.ListenPort}/proxy.pac?v={PacVersion}";
@@ -148,6 +179,7 @@ public class HelperState
             File.WriteAllText(RulesPath, JsonSerializer.Serialize(new RulesData(), JsonOpts));
         Rules = JsonSerializer.Deserialize<RulesData>(File.ReadAllText(RulesPath)) ?? new RulesData();
 
+        RefreshV2RayNRoutingDomains(rebuildPacIfChanged: false, force: true);
         ReloadGeoSite(applyRegistry: false);
     }
 
@@ -568,13 +600,99 @@ public class HelperState
         };
     }
 
+    public void RefreshV2RayNRoutingDomains(bool rebuildPacIfChanged, bool force = false)
+    {
+        string dir = ResolveV2RayNDir();
+        string dbPath = string.IsNullOrWhiteSpace(dir) ? "" : Path.Combine(dir, "guiConfigs", "guiNDB.db");
+        string sig = "";
+        if (!string.IsNullOrEmpty(dbPath) && File.Exists(dbPath))
+        {
+            try
+            {
+                var fi = new FileInfo(dbPath);
+                sig = $"{dbPath}|{fi.LastWriteTimeUtc.Ticks}|{fi.Length}";
+                string wal = dbPath + "-wal";
+                if (File.Exists(wal))
+                {
+                    var wfi = new FileInfo(wal);
+                    sig += $"|{wfi.LastWriteTimeUtc.Ticks}|{wfi.Length}";
+                }
+            }
+            catch { }
+        }
+
+        lock (_lock)
+        {
+            if (!force && sig == _lastGuiDbSig) return;
+        }
+
+        var active = SystemServices.ReadActiveV2RayNRoutingDomains(dir);
+        bool extChanged;
+        lock (_lock)
+        {
+            _lastGuiDbSig = sig;
+            extChanged =
+                !_v2ExtProxy.SequenceEqual(active.ExternalProxyDomains, StringComparer.OrdinalIgnoreCase) ||
+                !_v2ExtDirect.SequenceEqual(active.ExternalDirectDomains, StringComparer.OrdinalIgnoreCase);
+
+            _v2RoutingRemarks = active.RoutingRemarks;
+            _v2ExtProxy = active.ExternalProxyDomains;
+            _v2ExtDirect = active.ExternalDirectDomains;
+            _v2ManagedProxy = active.ManagedProxyDomains;
+            _v2ManagedDirect = active.ManagedDirectDomains;
+        }
+
+        if (extChanged && rebuildPacIfChanged)
+            RebuildPac(applyRegistry: true);
+    }
+
+    public (bool Ok, string Message) SyncRulesToV2RayNManual()
+    {
+        if (Interlocked.CompareExchange(ref _v2OpBusy, 1, 0) != 0)
+            return (false, L10n.T("正在执行 v2rayN 操作，请稍候", "v2rayN operation is already in progress."));
+        try
+        {
+            List<string> fp;
+            List<string> fd;
+            lock (_lock)
+            {
+                fp = Rules.ForceProxy.ToList();
+                fd = Rules.ForceDirect.ToList();
+            }
+
+            string dir = ResolveV2RayNDir();
+            var (ok, msg) = SystemServices.SyncManagedRulesToV2RayNRoutingAndRestart(dir, fp, fd);
+            if (ok)
+            {
+                lock (_lock) _lastConflictActionTick = Environment.TickCount64;
+                RefreshV2RayNRoutingDomains(rebuildPacIfChanged: true, force: true);
+            }
+            return (ok, msg);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _v2OpBusy, 0);
+        }
+    }
+
     public void RebuildPac(bool applyRegistry = true)
     {
         lock (_lock)
         {
             PacVersion++;
+            var mergedProxy = Rules.ForceProxy
+                .Concat(_v2ExtProxy)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var proxySet = new HashSet<string>(mergedProxy, StringComparer.OrdinalIgnoreCase);
+            var mergedDirect = Rules.ForceDirect
+                .Concat(_v2ExtDirect)
+                .Where(d => !proxySet.Contains(d))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
             PacScript = GeoSiteAndBloom.BuildPacScript(
-                Cfg.ProxyHost, Cfg.ProxyPort, Rules.ForceProxy, Rules.ForceDirect, _bfM, _bfK, _bfB64);
+                Cfg.ProxyHost, Cfg.ProxyPort, mergedProxy, mergedDirect, _bfM, _bfK, _bfB64);
             PacSizeKb = Encoding.UTF8.GetByteCount(PacScript) / 1024.0;
             if (applyRegistry && CurrentMode == "PAC")
                 SystemServices.SetSystemPac(PacUrl);
@@ -830,9 +948,9 @@ public class HelperState
         }
     }
 
-    public (Guid Id, List<LogEntry> Snapshot, Channel<LogEntry> Channel) SubscribeLogs()
+    public (Guid Id, List<LogEntry> Snapshot, Channel<LogStreamEvent> Channel) SubscribeLogs()
     {
-        var ch = Channel.CreateBounded<LogEntry>(new BoundedChannelOptions(200) { FullMode = BoundedChannelFullMode.DropOldest });
+        var ch = Channel.CreateBounded<LogStreamEvent>(new BoundedChannelOptions(300) { FullMode = BoundedChannelFullMode.DropOldest });
         var id = Guid.NewGuid();
         List<LogEntry> snap;
         lock (_lock)
@@ -850,137 +968,540 @@ public class HelperState
         lock (_lock)
         {
             _logs.Enqueue(entry);
-            while (_logs.Count > 500) _logs.Dequeue();
+            while (_logs.Count > 800) _logs.Dequeue();
         }
-        foreach (var ch in _subscribers.Values) ch.Writer.TryWrite(entry);
+        var ev = new LogStreamEvent("log", entry);
+        foreach (var ch in _subscribers.Values) ch.Writer.TryWrite(ev);
     }
 
-    private static LogEntry? ParseLogLine(string line, bool isErrorLog)
+    private void BroadcastLogReset(string fileName)
     {
-        if (isErrorLog)
+        lock (_lock) _logs.Clear();
+        var ev = new LogStreamEvent("reset", File: fileName);
+        foreach (var ch in _subscribers.Values) ch.Writer.TryWrite(ev);
+    }
+
+    private static string ClassifyLogFileKind(string fileName)
+    {
+        if (fileName.StartsWith("Verror_", StringComparison.OrdinalIgnoreCase)) return "error";
+        if (fileName.StartsWith("Vaccess_", StringComparison.OrdinalIgnoreCase)) return "access";
+        return "shell";
+    }
+
+    public List<LogFileInfo> ListLogFiles()
+    {
+        string logDir = ResolveLogDir();
+        if (string.IsNullOrWhiteSpace(logDir) || !Directory.Exists(logDir))
+            return [];
+
+        string activeName;
+        lock (_lock) activeName = string.IsNullOrEmpty(CurrentLogFile) ? "" : Path.GetFileName(CurrentLogFile);
+
+        try
         {
-            var m = ErrorRegex.Match(line);
-            if (!m.Success) return null;
-            string outbound = m.Groups["outbound"].Success ? m.Groups["outbound"].Value.Trim() : "default";
-            return new LogEntry(
-                m.Groups["time"].Value.Split(' ')[^1],
-                m.Groups["proto"].Value.ToUpperInvariant(),
-                m.Groups["host"].Value.Trim('[', ']'),
-                m.Groups["port"].Value,
-                "tun",
-                outbound);
+            var rawFiles = Directory.EnumerateFiles(logDir)
+                .Where(f => f.EndsWith(".txt", StringComparison.OrdinalIgnoreCase) ||
+                            f.EndsWith(".log", StringComparison.OrdinalIgnoreCase))
+                .Select(f =>
+                {
+                    try
+                    {
+                        var fi = new FileInfo(f);
+                        return (FullPath: f, fi.Name, fi.Length, fi.LastWriteTimeUtc);
+                    }
+                    catch { return (FullPath: "", Name: "", Length: 0L, LastWriteTimeUtc: DateTime.MinValue); }
+                })
+                .Where(x => !string.IsNullOrEmpty(x.Name))
+                .OrderByDescending(x => x.LastWriteTimeUtc)
+                .Take(40)
+                .ToList();
+
+            string latestDate = "";
+            foreach (var f in rawFiles)
+            {
+                var dm = LogDateTokenRegex.Match(f.Name);
+                if (dm.Success && string.CompareOrdinal(dm.Value, latestDate) > 0)
+                    latestDate = dm.Value;
+            }
+            string todayStr = DateTime.Now.ToString("yyyy-MM-dd");
+            string refDate = !string.IsNullOrEmpty(latestDate) ? latestDate : todayStr;
+
+            return rawFiles.Select(f =>
+            {
+                bool isToday = f.Name.Contains(refDate, StringComparison.OrdinalIgnoreCase) ||
+                               f.Name.Contains(todayStr, StringComparison.OrdinalIgnoreCase);
+                long updatedMs = f.LastWriteTimeUtc == DateTime.MinValue
+                    ? 0
+                    : new DateTimeOffset(DateTime.SpecifyKind(f.LastWriteTimeUtc, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
+                return new LogFileInfo(
+                    f.Name,
+                    f.Length,
+                    updatedMs,
+                    ClassifyLogFileKind(f.Name),
+                    isToday,
+                    !string.IsNullOrEmpty(activeName) && f.Name.Equals(activeName, StringComparison.OrdinalIgnoreCase));
+            }).ToList();
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    public object ListLogFilesDto()
+    {
+        string selected;
+        string currentName;
+        long updatedMs;
+        lock (_lock)
+        {
+            selected = _selectedLogFile;
+            currentName = string.IsNullOrEmpty(CurrentLogFile) ? "" : Path.GetFileName(CurrentLogFile);
+            updatedMs = CurrentLogUpdatedAtMs;
+        }
+        return new
+        {
+            auto_follow = string.IsNullOrEmpty(selected),
+            selected,
+            current = currentName,
+            updated_at_ms = updatedMs,
+            log_dir = ResolveLogDir(),
+            files = ListLogFiles()
+        };
+    }
+
+    public (bool Ok, string Message, string Selected) SelectLogFile(string? rawName)
+    {
+        string req = (rawName ?? "").Trim();
+        if (string.IsNullOrEmpty(req) || req.Equals("auto", StringComparison.OrdinalIgnoreCase))
+        {
+            lock (_lock)
+            {
+                _selectedLogFile = "";
+                _logSwitchVersion++;
+            }
+            BroadcastLogReset("");
+            return (true, "auto", "");
+        }
+
+        string logDir = ResolveLogDir();
+        if (string.IsNullOrWhiteSpace(logDir) || !Directory.Exists(logDir))
+            return (false, L10n.T("日志目录不存在", "Log directory does not exist"), "");
+
+        if (req.Equals("verror", StringComparison.OrdinalIgnoreCase))
+        {
+            string latestVerr = Directory.GetFiles(logDir, "Verror_*.txt")
+                .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase)
+                .FirstOrDefault() ?? "";
+            if (string.IsNullOrEmpty(latestVerr))
+                return (false, L10n.T("未找到 Verror 日志文件", "No Verror log file found"), "");
+            req = Path.GetFileName(latestVerr);
+        }
+
+        string safeName = Path.GetFileName(req);
+        if (!string.Equals(safeName, req, StringComparison.Ordinal) || req.Contains(".."))
+            return (false, L10n.T("非法的日志文件名", "Invalid log filename"), "");
+
+        string fullPath = Path.Combine(logDir, safeName);
+        if (!File.Exists(fullPath))
+            return (false, L10n.T("日志文件不存在", "Log file does not exist"), "");
+
+        lock (_lock)
+        {
+            _selectedLogFile = safeName;
+            _logSwitchVersion++;
+        }
+        BroadcastLogReset(safeName);
+        return (true, "ok", safeName);
+    }
+
+    public (bool Ok, string Message) OpenLogDir()
+    {
+        string dir = ResolveLogDir();
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
+            return (false, L10n.T("日志目录不存在", "Log directory does not exist"));
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", dir) { UseShellExecute = true });
+            return (true, dir);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private static LogEntry? ParseLogLine(string line, string fileName, bool preferError)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return null;
+
+        string level = LogAlertService.ClassifyLevel(line);
+        string source = string.IsNullOrWhiteSpace(fileName) ? "" : Path.GetFileName(fileName);
+
+        Match TryAccess() => AccessRegex.Match(line);
+        Match TryError() => ErrorRegex.Match(line);
+
+        if (preferError)
+        {
+            var em = TryError();
+            if (em.Success)
+            {
+                string outbound = em.Groups["outbound"].Success ? em.Groups["outbound"].Value.Trim() : "default";
+                return new LogEntry(
+                    em.Groups["time"].Value.Split(' ')[^1],
+                    em.Groups["proto"].Value.ToUpperInvariant(),
+                    em.Groups["host"].Value.Trim('[', ']'),
+                    em.Groups["port"].Value,
+                    "tun",
+                    outbound,
+                    line,
+                    true,
+                    level,
+                    source);
+            }
+
+            var am = TryAccess();
+            if (am.Success)
+            {
+                string proto = am.Groups["proto"].Success ? am.Groups["proto"].Value.ToUpperInvariant() : "HTTP";
+                string port = am.Groups["port"].Success ? am.Groups["port"].Value : (proto == "HTTPS" ? "443" : "80");
+                return new LogEntry(
+                    am.Groups["time"].Value.Split(' ')[^1],
+                    proto,
+                    am.Groups["host"].Value.Trim('[', ']'),
+                    port,
+                    am.Groups["inbound"].Value.Trim(),
+                    am.Groups["outbound"].Value.Trim(),
+                    line,
+                    true,
+                    level,
+                    source);
+            }
         }
         else
         {
-            var m = AccessRegex.Match(line);
-            if (!m.Success) return null;
-            string proto = m.Groups["proto"].Success ? m.Groups["proto"].Value.ToUpperInvariant() : "HTTP";
-            string port = m.Groups["port"].Success ? m.Groups["port"].Value : (proto == "HTTPS" ? "443" : "80");
-            return new LogEntry(
-                m.Groups["time"].Value.Split(' ')[^1],
-                proto,
-                m.Groups["host"].Value.Trim('[', ']'),
-                port,
-                m.Groups["inbound"].Value.Trim(),
-                m.Groups["outbound"].Value.Trim());
+            var am = TryAccess();
+            if (am.Success)
+            {
+                string proto = am.Groups["proto"].Success ? am.Groups["proto"].Value.ToUpperInvariant() : "HTTP";
+                string port = am.Groups["port"].Success ? am.Groups["port"].Value : (proto == "HTTPS" ? "443" : "80");
+                return new LogEntry(
+                    am.Groups["time"].Value.Split(' ')[^1],
+                    proto,
+                    am.Groups["host"].Value.Trim('[', ']'),
+                    port,
+                    am.Groups["inbound"].Value.Trim(),
+                    am.Groups["outbound"].Value.Trim(),
+                    line,
+                    true,
+                    level,
+                    source);
+            }
+
+            var em = TryError();
+            if (em.Success)
+            {
+                string outbound = em.Groups["outbound"].Success ? em.Groups["outbound"].Value.Trim() : "default";
+                return new LogEntry(
+                    em.Groups["time"].Value.Split(' ')[^1],
+                    em.Groups["proto"].Value.ToUpperInvariant(),
+                    em.Groups["host"].Value.Trim('[', ']'),
+                    em.Groups["port"].Value,
+                    "tun",
+                    outbound,
+                    line,
+                    true,
+                    level,
+                    source);
+            }
         }
+
+        // 未匹配正则时保留原始行兜底，严禁静默丢弃
+        return new LogEntry(
+            LogAlertService.ExtractTime(line),
+            "RAW",
+            "",
+            "",
+            "",
+            "",
+            line,
+            false,
+            level,
+            source);
+    }
+
+    private static string ResolveLatestByPrefix(string logDir, string prefix)
+    {
+        if (string.IsNullOrWhiteSpace(logDir) || !Directory.Exists(logDir)) return "";
+        try
+        {
+            return Directory.GetFiles(logDir, $"{prefix}*.txt")
+                            .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase)
+                            .FirstOrDefault() ?? "";
+        }
+        catch { return ""; }
     }
 
     public async Task RunLogTailLoopAsync()
     {
         string currentPath = "";
+        string currentName = "";
         bool currentIsError = false;
+        DateTime currentCreatedUtc = DateTime.MinValue;
         int seenCfgVer = -1;
+        int seenSwitchVer = -1;
         FileStream? fs = null;
         StreamReader? sr = null;
+
+        // 后台 Verror 告警监听器（在 PAC 模式下也能捕获 Xray 错误并触发托盘提示）
+        string alertPath = "";
+        DateTime alertCreatedUtc = DateTime.MinValue;
+        FileStream? alertFs = null;
+        StreamReader? alertSr = null;
+
+        void CloseMain()
+        {
+            sr?.Dispose(); fs?.Dispose(); sr = null; fs = null;
+        }
+
+        void CloseAlert()
+        {
+            alertSr?.Dispose(); alertFs?.Dispose(); alertSr = null; alertFs = null;
+        }
 
         try
         {
             while (!Cts.Token.IsCancellationRequested)
             {
-                bool wantError = TunActive;
-                string prefix = wantError ? "Verror_" : Cfg.LogPrefix;
                 string logDir = ResolveLogDir();
-                int cfgVer;
-                lock (_lock) cfgVer = _configVersion;
-
-                string latest = "";
-                if (!string.IsNullOrWhiteSpace(logDir) && Directory.Exists(logDir))
+                int cfgVer, switchVer;
+                string selectedFile;
+                string accessPrefix;
+                bool tunNow;
+                lock (_lock)
                 {
-                    latest = Directory.GetFiles(logDir, $"{prefix}*.txt")
-                                      .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase)
-                                      .FirstOrDefault() ?? "";
+                    cfgVer = _configVersion;
+                    switchVer = _logSwitchVersion;
+                    selectedFile = _selectedLogFile;
+                    accessPrefix = Cfg.LogPrefix;
+                    tunNow = TunActive;
                 }
 
-                if (cfgVer != seenCfgVer)
+                if (cfgVer != seenCfgVer || switchVer != seenSwitchVer)
                 {
+                    bool cfgChanged = cfgVer != seenCfgVer;
                     seenCfgVer = cfgVer;
-                    sr?.Dispose(); fs?.Dispose(); sr = null; fs = null;
+                    seenSwitchVer = switchVer;
+                    CloseMain();
                     currentPath = "";
-                    lock (_lock) CurrentLogFile = "";
+                    currentName = "";
+                    currentCreatedUtc = DateTime.MinValue;
+                    if (cfgChanged)
+                    {
+                        CloseAlert();
+                        alertPath = "";
+                        alertCreatedUtc = DateTime.MinValue;
+                        BroadcastLogReset("");
+                    }
+                    lock (_lock)
+                    {
+                        CurrentLogFile = "";
+                        CurrentLogUpdatedAtMs = 0;
+                    }
                 }
 
-                if (!string.IsNullOrEmpty(latest) && (latest != currentPath || wantError != currentIsError))
+                string targetPath = "";
+                bool wantError = tunNow;
+                if (!string.IsNullOrEmpty(selectedFile) && !string.IsNullOrWhiteSpace(logDir))
                 {
-                    sr?.Dispose(); fs?.Dispose(); sr = null; fs = null;
-                    currentPath = latest;
+                    string manualCandidate = Path.Combine(logDir, selectedFile);
+                    if (File.Exists(manualCandidate))
+                    {
+                        targetPath = manualCandidate;
+                        wantError = selectedFile.StartsWith("Verror_", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else
+                    {
+                        // 手动选中的文件被删除时自动回退到主日志跟踪
+                        lock (_lock) _selectedLogFile = "";
+                        selectedFile = "";
+                    }
+                }
+
+                if (string.IsNullOrEmpty(targetPath))
+                {
+                    string prefix = tunNow ? "Verror_" : accessPrefix;
+                    targetPath = ResolveLatestByPrefix(logDir, prefix);
+                    wantError = tunNow;
+                }
+
+                if (!string.IsNullOrEmpty(targetPath) &&
+                    (targetPath != currentPath || wantError != currentIsError || fs == null || sr == null))
+                {
+                    bool pathChanged = !targetPath.Equals(currentPath, StringComparison.OrdinalIgnoreCase);
+                    CloseMain();
+                    currentPath = targetPath;
+                    currentName = Path.GetFileName(targetPath);
                     currentIsError = wantError;
+                    if (pathChanged) BroadcastLogReset(currentName);
+
                     lock (_lock) CurrentLogFile = currentPath;
                     try
                     {
+                        var fi = new FileInfo(currentPath);
+                        currentCreatedUtc = fi.CreationTimeUtc;
+                        lock (_lock)
+                        {
+                            CurrentLogUpdatedAtMs = new DateTimeOffset(DateTime.SpecifyKind(fi.LastWriteTimeUtc, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
+                        }
+
                         fs = new FileStream(currentPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                        sr = new StreamReader(fs, Encoding.UTF8);
+                        sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
                         var tail = new Queue<string>();
                         while (await sr.ReadLineAsync() is { } line)
                         {
                             tail.Enqueue(line);
-                            if (tail.Count > 100) tail.Dequeue();
+                            if (tail.Count > 200) tail.Dequeue();
                         }
                         foreach (var l in tail)
                         {
-                            var item = ParseLogLine(l, currentIsError);
+                            var item = ParseLogLine(l, currentName, currentIsError);
                             if (item != null) PushLog(item);
                         }
                     }
-                    catch { sr?.Dispose(); fs?.Dispose(); sr = null; fs = null; }
+                    catch
+                    {
+                        CloseMain();
+                    }
                 }
 
-                if (fs != null && sr != null)
+                if (fs != null && sr != null && !string.IsNullOrEmpty(currentPath))
                 {
                     try
                     {
-                        long len = new FileInfo(currentPath).Length;
-                        if (len > MaxLogBytes)
+                        var fi = new FileInfo(currentPath);
+                        if (!fi.Exists)
                         {
-                            try
+                            CloseMain();
+                            currentPath = "";
+                        }
+                        else
+                        {
+                            long len = fi.Length;
+                            long updatedMs = new DateTimeOffset(DateTime.SpecifyKind(fi.LastWriteTimeUtc, DateTimeKind.Utc)).ToUnixTimeMilliseconds();
+                            lock (_lock) CurrentLogUpdatedAtMs = updatedMs;
+
+                            if (len > MaxLogBytes)
                             {
-                                using var tf = new FileStream(currentPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
-                                tf.SetLength(0);
-                                fs.Seek(0, SeekOrigin.Begin);
-                                sr.DiscardBufferedData();
-                                len = 0;
+                                try
+                                {
+                                    using var tf = new FileStream(currentPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                                    tf.SetLength(0);
+                                    fs.Seek(0, SeekOrigin.Begin);
+                                    sr.DiscardBufferedData();
+                                    len = 0;
+                                }
+                                catch { }
                             }
-                            catch { }
-                        }
-                        if (len < fs.Position)
-                        {
-                            fs.Seek(0, SeekOrigin.Begin);
-                            sr.DiscardBufferedData();
-                        }
-                        while (await sr.ReadLineAsync() is { } line)
-                        {
-                            var item = ParseLogLine(line, currentIsError);
-                            if (item != null) PushLog(item);
+
+                            if (fi.CreationTimeUtc != currentCreatedUtc && currentCreatedUtc != DateTime.MinValue)
+                            {
+                                CloseMain();
+                                currentPath = "";
+                            }
+                            else
+                            {
+                                if (len < fs.Position)
+                                {
+                                    fs.Seek(0, SeekOrigin.Begin);
+                                    sr.DiscardBufferedData();
+                                }
+                                while (await sr.ReadLineAsync() is { } line)
+                                {
+                                    var item = ParseLogLine(line, currentName, currentIsError);
+                                    if (item != null) PushLog(item);
+                                    AlertService.InspectLine(line, currentName, isInitialLoad: false);
+                                }
+                            }
                         }
                     }
-                    catch { sr?.Dispose(); fs?.Dispose(); sr = null; fs = null; currentPath = ""; }
+                    catch
+                    {
+                        CloseMain();
+                    }
+                }
+
+                // 后台单独监听最新 Verror_*.txt 的增量行，确保任何模式下错误都能触发托盘告警
+                string latestVerror = ResolveLatestByPrefix(logDir, "Verror_");
+                bool mainIsLatestVerror = !string.IsNullOrEmpty(latestVerror) &&
+                                          latestVerror.Equals(currentPath, StringComparison.OrdinalIgnoreCase);
+
+                if (string.IsNullOrEmpty(latestVerror) || mainIsLatestVerror)
+                {
+                    CloseAlert();
+                    alertPath = "";
+                    alertCreatedUtc = DateTime.MinValue;
+                }
+                else
+                {
+                    if (!latestVerror.Equals(alertPath, StringComparison.OrdinalIgnoreCase) || alertFs == null || alertSr == null)
+                    {
+                        CloseAlert();
+                        alertPath = latestVerror;
+                        try
+                        {
+                            var afi = new FileInfo(alertPath);
+                            alertCreatedUtc = afi.CreationTimeUtc;
+                            alertFs = new FileStream(alertPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                            alertFs.Seek(0, SeekOrigin.End);
+                            alertSr = new StreamReader(alertFs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                        }
+                        catch
+                        {
+                            CloseAlert();
+                        }
+                    }
+
+                    if (alertFs != null && alertSr != null)
+                    {
+                        try
+                        {
+                            var afi = new FileInfo(alertPath);
+                            if (!afi.Exists || (alertCreatedUtc != DateTime.MinValue && afi.CreationTimeUtc != alertCreatedUtc))
+                            {
+                                CloseAlert();
+                                alertPath = "";
+                            }
+                            else
+                            {
+                                if (afi.Length < alertFs.Position)
+                                {
+                                    alertFs.Seek(0, SeekOrigin.Begin);
+                                    alertSr.DiscardBufferedData();
+                                }
+                                string alertName = Path.GetFileName(alertPath);
+                                while (await alertSr.ReadLineAsync() is { } aLine)
+                                {
+                                    AlertService.InspectLine(aLine, alertName, isInitialLoad: false);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            CloseAlert();
+                        }
+                    }
                 }
 
                 await Task.Delay(350, Cts.Token);
             }
         }
         catch (OperationCanceledException) { }
-        finally { sr?.Dispose(); fs?.Dispose(); }
+        finally
+        {
+            CloseMain();
+            CloseAlert();
+        }
     }
 
     public object StatusDto()
@@ -1000,6 +1521,11 @@ public class HelperState
                 pac_url = PacUrl,
                 // 保持 "(未检测到日志)" 作为固定标识，由前端 ui/index.html 按所选语言渲染
                 log_file = string.IsNullOrEmpty(CurrentLogFile) ? "(未检测到日志)" : Path.GetFileName(CurrentLogFile),
+                log_file_updated_ms = CurrentLogUpdatedAtMs,
+                log_auto_follow = string.IsNullOrEmpty(_selectedLogFile),
+                latest_alert = AlertService.GetLatestAlert(),
+                alert_count = AlertService.Count,
+                xray_stats = XrayStats.ToDto(),
                 auto_toggle_udp_with_tun = Cfg.AutoToggleUdpWithTun,
                 tun_udp_allow_delay_ms = Cfg.TunUdpAllowDelayMs,
                 udp_auto_paused = _autoPausedFwRules.Count > 0,
@@ -1019,11 +1545,21 @@ public class HelperState
     {
         lock (_lock)
         {
+            var fpSet = new HashSet<string>(Rules.ForceProxy, StringComparer.OrdinalIgnoreCase);
+            var fdSet = new HashSet<string>(Rules.ForceDirect, StringComparer.OrdinalIgnoreCase);
+            var mpSet = new HashSet<string>(_v2ManagedProxy, StringComparer.OrdinalIgnoreCase);
+            var mdSet = new HashSet<string>(_v2ManagedDirect, StringComparer.OrdinalIgnoreCase);
+            bool inSync = fpSet.SetEquals(mpSet) && fdSet.SetEquals(mdSet);
+
             return new
             {
                 force_proxy = Rules.ForceProxy.ToList(),
                 force_direct = Rules.ForceDirect.ToList(),
-                china_count = ChinaCount
+                china_count = ChinaCount,
+                v2rayn_routing_name = _v2RoutingRemarks,
+                v2rayn_external_proxy = _v2ExtProxy.ToList(),
+                v2rayn_external_direct = _v2ExtDirect.ToList(),
+                v2rayn_in_sync = inSync
             };
         }
     }
@@ -1074,6 +1610,8 @@ internal static class Program
         var state = new HelperState();
         AppDomain.CurrentDomain.ProcessExit += (_, _) =>
         {
+            state.XrayStats.MarkStaleAndFlush();
+            state.XrayStats.Dispose();
             state.RestoreAutoPausedFwRules("process_exit", allowUac: false);
             SystemServices.ClearSystemPac();
         };
@@ -1090,6 +1628,8 @@ internal static class Program
         {
             if (Interlocked.Exchange(ref shuttingDown, 1) == 1) return;
             state.Cts.Cancel();
+            state.XrayStats.MarkStaleAndFlush();
+            state.XrayStats.Dispose();
             state.RestoreAutoPausedFwRules("shutdown", allowUac: false);
             SystemServices.ClearSystemPac();
             _ = app.StopAsync();
@@ -1116,6 +1656,31 @@ internal static class Program
         app.MapGet("/api/status", () => Results.Json(state.StatusDto()));
         app.MapGet("/api/rules", () => Results.Json(state.RulesDto()));
         app.MapGet("/api/config", () => Results.Json(state.ConfigDto()));
+        app.MapGet("/api/stats", () => Results.Json(state.XrayStats.ToDto()));
+        app.MapGet("/api/alerts", () => Results.Json(new { alerts = state.AlertService.GetRecentAlerts() }));
+        app.MapGet("/api/latency", () => Results.Json(state.LatencyProbe.ToDto()));
+        app.MapPost("/api/latency/test", () =>
+        {
+            _ = Task.Run(() => state.LatencyProbe.ProbeAllAsync(
+                state.ResolveV2RayNDir(),
+                state.Cfg.ProxyHost,
+                state.Cfg.ProxyPort,
+                force: true,
+                state.Cts.Token));
+            return Results.Json(new { ok = true, probing = true });
+        });
+        app.MapGet("/api/logs/files", () => Results.Json(state.ListLogFilesDto()));
+        app.MapPost("/api/logs/select", async (HttpContext ctx) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(ctx.Request.Body);
+            var (ok, msg, selected) = state.SelectLogFile(body?.GetValueOrDefault("file"));
+            return Results.Json(new { ok, message = msg, selected, files = state.ListLogFilesDto() }, statusCode: ok ? 200 : 400);
+        });
+        app.MapPost("/api/logs/open-dir", () =>
+        {
+            var (ok, msg) = state.OpenLogDir();
+            return Results.Json(new { ok, message = msg }, statusCode: ok ? 200 : 400);
+        });
         app.MapGet("/api/detect-v2rayn", () =>
         {
             string dir = SystemServices.DetectV2RayNDir();
@@ -1135,10 +1700,33 @@ internal static class Program
                     await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(item)}\n\n", ctx.RequestAborted);
                 }
                 await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
-                await foreach (var item in ch.Reader.ReadAllAsync(ctx.RequestAborted))
+
+                var ct = ctx.RequestAborted;
+                while (!ct.IsCancellationRequested)
                 {
-                    await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(item)}\n\n", ctx.RequestAborted);
-                    await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
+                    var readTask = ch.Reader.WaitToReadAsync(ct).AsTask();
+                    var delayTask = Task.Delay(15000, ct);
+                    var done = await Task.WhenAny(readTask, delayTask);
+                    if (done == delayTask)
+                    {
+                        await ctx.Response.WriteAsync(": ping\n\n", ct);
+                        await ctx.Response.Body.FlushAsync(ct);
+                        continue;
+                    }
+                    if (!await readTask) break;
+                    while (ch.Reader.TryRead(out var ev))
+                    {
+                        if (ev.EventType == "reset")
+                        {
+                            string resetJson = JsonSerializer.Serialize(new { file = ev.File ?? "" });
+                            await ctx.Response.WriteAsync($"event: reset\ndata: {resetJson}\n\n", ct);
+                        }
+                        else if (ev.Entry != null)
+                        {
+                            await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(ev.Entry)}\n\n", ct);
+                        }
+                    }
+                    await ctx.Response.Body.FlushAsync(ct);
                 }
             }
             catch { }
@@ -1162,6 +1750,11 @@ internal static class Program
             var body = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(ctx.Request.Body);
             bool ok = state.RemoveRule(body?.GetValueOrDefault("list") ?? "", body?.GetValueOrDefault("domain") ?? "");
             return Results.Json(new { ok, pac_version = state.PacVersion });
+        });
+        app.MapPost("/api/rules/sync-v2rayn", () =>
+        {
+            var (ok, msg) = state.SyncRulesToV2RayNManual();
+            return Results.Json(new { ok, message = msg, rules = state.RulesDto() }, statusCode: ok ? 200 : 400);
         });
         app.MapPost("/api/mode", async (HttpContext ctx) =>
         {
@@ -1232,15 +1825,39 @@ internal static class Program
             while (!state.Cts.Token.IsCancellationRequested)
             {
                 await Task.Delay(1000, state.Cts.Token).ContinueWith(_ => { });
-                if (!state.Cts.Token.IsCancellationRequested) state.RefreshInterfacesAndSync();
+                if (!state.Cts.Token.IsCancellationRequested)
+                {
+                    state.RefreshInterfacesAndSync();
+                    state.RefreshV2RayNRoutingDomains(rebuildPacIfChanged: true);
+                }
             }
         });
         _ = Task.Run(() => state.RunLogTailLoopAsync());
+        _ = Task.Run(() => state.XrayStats.RunLoopAsync(
+            () => state.ResolveV2RayNDir(),
+            () => state.Cfg.XrayStatsUrl,
+            () => state.TunActive,
+            () => state.ManualPaused,
+            state.Cts.Token));
         _ = app.RunAsync();
 
+        string errorLogUrl = state.UiUrl + "?tab=logs&level=error&file=verror";
         var menu = new ContextMenuStrip();
         var nodeSep = new ToolStripSeparator();
         var routingSep = new ToolStripSeparator();
+        var recentAlertItem = new ToolStripMenuItem("", null, (_, _) => SystemServices.OpenInBrowser(errorLogUrl))
+        {
+            Visible = false
+        };
+        var testLatencyItem = new ToolStripMenuItem(
+            L10n.T("测全部真延迟", "Test All True Delay"),
+            null,
+            (_, _) => _ = Task.Run(() => state.LatencyProbe.ProbeAllAsync(
+                state.ResolveV2RayNDir(),
+                state.Cfg.ProxyHost,
+                state.Cfg.ProxyPort,
+                force: true,
+                state.Cts.Token)));
         var tunItem = new ToolStripMenuItem(
             L10n.T("开启 TUN 模式", "Enable TUN Mode"),
             null,
@@ -1263,10 +1880,44 @@ internal static class Program
             null,
             (_, _) => ShutdownAll());
 
-        menu.Items.AddRange([nodeSep, routingSep, tunItem, pauseItem, openItem, exitSep, exitItem]);
+        menu.Items.AddRange([nodeSep, routingSep, recentAlertItem, testLatencyItem, tunItem, pauseItem, openItem, exitSep, exitItem]);
 
         var dynamicNodeItems = new List<ToolStripItem>();
+        var nodeMenuItems = new List<(ToolStripMenuItem Item, V2NodeInfo Node)>();
+        List<string> lastNodeIds = [];
         static string EscMenu(string s) => s.Replace("&", "&&");
+
+        void UpdateTestLatencyMenuItem()
+        {
+            if (state.LatencyProbe.IsProbing)
+            {
+                var (done, total) = state.LatencyProbe.Progress;
+                testLatencyItem.Text = total > 0
+                    ? L10n.T($"正在测真延迟 ({done}/{total})...", $"Testing true delay ({done}/{total})...")
+                    : L10n.T("正在测真延迟...", "Testing true delay...");
+                testLatencyItem.Enabled = false;
+            }
+            else
+            {
+                testLatencyItem.Text = L10n.T("测全部真延迟", "Test All True Delay");
+                testLatencyItem.Enabled = true;
+            }
+        }
+
+        void UpdateRecentAlertMenuItem()
+        {
+            var latest = state.AlertService.GetLatestAlert();
+            if (latest == null)
+            {
+                recentAlertItem.Visible = false;
+                return;
+            }
+            string countSuffix = latest.Count > 1 ? $" (x{latest.Count})" : "";
+            string text = $"{L10n.T("最近告警", "Latest Alert")}: {latest.Summary}{countSuffix}";
+            if (text.Length > 72) text = text[..69] + "...";
+            recentAlertItem.Text = EscMenu(text);
+            recentAlertItem.Visible = true;
+        }
 
         void RebuildTopLevelNodes()
         {
@@ -1276,8 +1927,10 @@ internal static class Program
                 old.Dispose();
             }
             dynamicNodeItems.Clear();
+            nodeMenuItems.Clear();
 
             var (currentId, nodes) = SystemServices.ListV2RayNNodes(state.ResolveV2RayNDir());
+            lastNodeIds = nodes.Select(n => n.IndexId).ToList();
             var toInsert = new List<ToolStripItem>();
 
             if (nodes.Count == 0)
@@ -1300,12 +1953,19 @@ internal static class Program
                     list.Add(n);
                 }
 
-                ToolStripMenuItem MakeNodeItem(V2NodeInfo n) => new(EscMenu(n.Remarks), null, (_, _) =>
-                    _ = Task.Run(() => state.SwitchV2RayNNodeManual(n.IndexId, n.SubId)))
+                ToolStripMenuItem MakeNodeItem(V2NodeInfo n)
                 {
-                    Checked = !string.IsNullOrEmpty(currentId) &&
-                              n.IndexId.Equals(currentId, StringComparison.OrdinalIgnoreCase)
-                };
+                    string suffix = state.LatencyProbe.FormatTraySuffix(n.IndexId);
+                    var item = new ToolStripMenuItem(EscMenu(n.Remarks + suffix), null, (_, _) =>
+                        _ = Task.Run(() => state.SwitchV2RayNNodeManual(n.IndexId, n.SubId)))
+                    {
+                        Checked = !string.IsNullOrEmpty(currentId) &&
+                                  n.IndexId.Equals(currentId, StringComparison.OrdinalIgnoreCase),
+                        Tag = n
+                    };
+                    nodeMenuItems.Add((item, n));
+                    return item;
+                }
 
                 if (groups.Count <= 1 || nodes.Count <= 25)
                 {
@@ -1369,19 +2029,72 @@ internal static class Program
             }
         }
 
+        state.LatencyProbe.LatencyUpdated += () =>
+        {
+            uiSync.Post(_ =>
+            {
+                if (Volatile.Read(ref shuttingDown) == 1) return;
+                UpdateTestLatencyMenuItem();
+                if (menu.Visible)
+                {
+                    foreach (var (item, node) in nodeMenuItems)
+                    {
+                        if (!item.IsDisposed)
+                        {
+                            string suffix = state.LatencyProbe.FormatTraySuffix(node.IndexId);
+                            item.Text = EscMenu(node.Remarks + suffix);
+                        }
+                    }
+                }
+            }, null);
+        };
+
+        state.AlertService.AlertTriggered += alert =>
+        {
+            uiSync.Post(_ =>
+            {
+                if (Volatile.Read(ref shuttingDown) == 1 || tray == null) return;
+                UpdateRecentAlertMenuItem();
+                try
+                {
+                    tray.ShowBalloonTip(
+                        4500,
+                        L10n.T("v2helper 错误告警", "v2helper Error Alert"),
+                        alert.Summary,
+                        ToolTipIcon.Warning);
+                }
+                catch { }
+            }, null);
+        };
+
         menu.Opening += (_, _) =>
         {
             RebuildTopLevelNodes();
             RebuildRoutingMenu();
+            UpdateRecentAlertMenuItem();
+            UpdateTestLatencyMenuItem();
             tunItem.Text = state.TunActive
                 ? L10n.T("关闭 TUN 模式", "Disable TUN Mode")
                 : L10n.T("开启 TUN 模式", "Enable TUN Mode");
             pauseItem.Text = state.ManualPaused
                 ? L10n.T("恢复自动 PAC", "Resume Auto PAC")
                 : L10n.T("暂停 PAC", "Pause PAC");
+
+            // 严禁阻塞 UI 线程：菜单展开先用缓存渲染，后台按需触发真延迟刷新
+            if (state.LatencyProbe.NeedsBackgroundRefresh(lastNodeIds))
+            {
+                _ = Task.Run(() => state.LatencyProbe.ProbeAllAsync(
+                    state.ResolveV2RayNDir(),
+                    state.Cfg.ProxyHost,
+                    state.Cfg.ProxyPort,
+                    force: false,
+                    state.Cts.Token));
+            }
         };
         RebuildTopLevelNodes();
         RebuildRoutingMenu();
+        UpdateRecentAlertMenuItem();
+        UpdateTestLatencyMenuItem();
 
         tray = new NotifyIcon
         {
@@ -1391,11 +2104,14 @@ internal static class Program
             Visible = true
         };
         tray.DoubleClick += (_, _) => SystemServices.OpenInBrowser(state.UiUrl);
+        tray.BalloonTipClicked += (_, _) => SystemServices.OpenInBrowser(errorLogUrl);
 
         if (state.Cfg.OpenBrowserOnStart)
             SystemServices.OpenInBrowser(state.UiUrl);
 
         Application.Run(appContext);
+        state.XrayStats.MarkStaleAndFlush();
+        state.XrayStats.Dispose();
         state.RestoreAutoPausedFwRules("exit", allowUac: false);
         SystemServices.ClearSystemPac();
     }
