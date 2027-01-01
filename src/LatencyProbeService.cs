@@ -353,23 +353,26 @@ public sealed class LatencyProbeService
             {
                 Timeout = TimeSpan.FromMilliseconds(PerNodeTimeoutMs)
             };
-            using var req1 = new HttpRequestMessage(HttpMethod.Get, pingUrl);
-            req1.Headers.TryAddWithoutValidation("User-Agent", "v2helper/1.0");
-
             // 计时器仅测量 HTTP 请求本身，不包含临时 xray 进程启动与端口等待；
-            // 若首包建立隧道成功，再在同一 keep-alive 连接上补测一次稳态 HTTP 204 往返耗时（对齐 v2rayN 真延迟口径）。
-            var sw = Stopwatch.StartNew();
-            using var resp1 = await http.SendAsync(req1, HttpCompletionOption.ResponseHeadersRead, ct);
-            sw.Stop();
-
-            int code1 = (int)resp1.StatusCode;
-            if (code1 < 200 || code1 >= 400)
+            // 首包结束后先显式消费响应体并释放连接回连接池，再在同一 keep-alive 连接上测稳态 HTTP 204 RTT（对齐 v2rayN 口径）。
+            int measuredMs;
             {
-                RecordResult(indexId, null, "error");
-                return;
+                using var req1 = new HttpRequestMessage(HttpMethod.Get, pingUrl);
+                req1.Headers.TryAddWithoutValidation("User-Agent", "v2helper/1.0");
+                var sw1 = Stopwatch.StartNew();
+                using var resp1 = await http.SendAsync(req1, HttpCompletionOption.ResponseHeadersRead, ct);
+                sw1.Stop();
+
+                int code1 = (int)resp1.StatusCode;
+                if (code1 < 200 || code1 >= 400)
+                {
+                    RecordResult(indexId, null, "error");
+                    return;
+                }
+                measuredMs = Math.Max(1, (int)sw1.ElapsedMilliseconds);
+                try { await resp1.Content.ReadAsByteArrayAsync(ct); } catch { }
             }
 
-            int measuredMs = Math.Max(1, (int)sw.ElapsedMilliseconds);
             try
             {
                 using var req2 = new HttpRequestMessage(HttpMethod.Get, pingUrl);
@@ -380,6 +383,7 @@ public sealed class LatencyProbeService
                 int code2 = (int)resp2.StatusCode;
                 if (code2 >= 200 && code2 < 400)
                     measuredMs = Math.Max(1, (int)sw2.ElapsedMilliseconds);
+                try { await resp2.Content.ReadAsByteArrayAsync(ct); } catch { }
             }
             catch { }
 
@@ -673,28 +677,22 @@ public sealed class LatencyProbeService
         string encryption = !string.IsNullOrWhiteSpace(p.Security) ? p.Security : GetJsonStr(proto, "VlessEncryption");
         string flow = !string.IsNullOrWhiteSpace(p.Flow) ? p.Flow : GetJsonStr(proto, "Flow");
 
-        var user = new JsonObject
+        // Xray 26+ 移除了 VLESS settings.vnext，要求使用扁平化的 settings（address/port/id/encryption/flow）
+        var settings = new JsonObject
         {
+            ["address"] = p.Address,
+            ["port"] = p.Port,
             ["id"] = id,
             ["encryption"] = string.IsNullOrWhiteSpace(encryption) ? "none" : encryption
         };
         if (!string.IsNullOrWhiteSpace(flow))
-            user["flow"] = flow;
+            settings["flow"] = flow;
 
         return new JsonObject
         {
             ["protocol"] = "vless",
-            ["settings"] = new JsonObject
-            {
-                ["vnext"] = new JsonArray(new JsonObject
-                {
-                    ["address"] = p.Address,
-                    ["port"] = p.Port,
-                    ["users"] = new JsonArray(user)
-                })
-            },
-            ["streamSettings"] = BuildStreamSettings(p, allowInsecure),
-            ["mux"] = new JsonObject { ["enabled"] = false, ["concurrency"] = -1 }
+            ["settings"] = settings,
+            ["streamSettings"] = BuildStreamSettings(p, allowInsecure)
         };
     }
 
@@ -755,8 +753,7 @@ public sealed class LatencyProbeService
                 ["port"] = p.Port,
                 ["version"] = 2
             },
-            ["streamSettings"] = stream,
-            ["mux"] = new JsonObject { ["enabled"] = false }
+            ["streamSettings"] = stream
         };
     }
 
@@ -779,8 +776,7 @@ public sealed class LatencyProbeService
                     })
                 })
             },
-            ["streamSettings"] = BuildStreamSettings(p, allowInsecure),
-            ["mux"] = new JsonObject { ["enabled"] = false }
+            ["streamSettings"] = BuildStreamSettings(p, allowInsecure)
         };
     }
 
@@ -799,8 +795,7 @@ public sealed class LatencyProbeService
                     ["password"] = password
                 })
             },
-            ["streamSettings"] = BuildStreamSettings(p, allowInsecure),
-            ["mux"] = new JsonObject { ["enabled"] = false }
+            ["streamSettings"] = BuildStreamSettings(p, allowInsecure)
         };
     }
 
@@ -818,8 +813,7 @@ public sealed class LatencyProbeService
                     ["password"] = password
                 })
             },
-            ["streamSettings"] = BuildStreamSettings(p, allowInsecure),
-            ["mux"] = new JsonObject { ["enabled"] = false }
+            ["streamSettings"] = BuildStreamSettings(p, allowInsecure)
         };
     }
 
