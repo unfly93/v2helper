@@ -81,6 +81,9 @@ public static class SystemServices
         InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0);
     }
 
+    public const string DefaultProxyOverride =
+        "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
+
     public static void SetSystemPac(string pacUrl)
     {
         using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable: true);
@@ -90,16 +93,31 @@ public static class SystemServices
         RefreshWinInet();
     }
 
-    public static void ClearSystemPac()
+    public static void SetSystemFixedProxy(string host, int port, string? proxyOverride = null)
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable: true);
+        if (key == null) return;
+        key.DeleteValue("AutoConfigURL", throwOnMissingValue: false);
+        key.SetValue("ProxyServer", $"{host}:{port}", RegistryValueKind.String);
+        key.SetValue("ProxyOverride", string.IsNullOrWhiteSpace(proxyOverride) ? DefaultProxyOverride : proxyOverride, RegistryValueKind.String);
+        key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
+        RefreshWinInet();
+    }
+
+    public static void ClearSystemProxy()
     {
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RegPath, writable: true);
-            key?.DeleteValue("AutoConfigURL", throwOnMissingValue: false);
+            if (key == null) return;
+            key.SetValue("ProxyEnable", 0, RegistryValueKind.DWord);
+            key.DeleteValue("AutoConfigURL", throwOnMissingValue: false);
             RefreshWinInet();
         }
         catch { }
     }
+
+    public static void ClearSystemPac() => ClearSystemProxy();
 
     public static void OpenInBrowser(string url)
     {

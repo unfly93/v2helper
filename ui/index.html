@@ -60,7 +60,8 @@
     box-shadow: 0 0 8px rgba(34,197,94,.6);
   }
   .brand-dot.TUN { background: var(--blue); box-shadow: 0 0 8px rgba(56,189,248,.6); }
-  .brand-dot.PAUSED { background: var(--amber); box-shadow: 0 0 8px rgba(245,158,11,.6); }
+  .brand-dot.SYSPROXY { background: var(--green); box-shadow: 0 0 8px rgba(34,197,94,.6); }
+  .brand-dot.PAUSED, .brand-dot.CLEAR, .brand-dot.UNCHANGED { background: var(--amber); box-shadow: 0 0 8px rgba(245,158,11,.6); }
 
   .status-card {
     background: var(--card);
@@ -79,9 +80,9 @@
     font-weight: 600;
     font-size: 12px;
   }
-  .badge-PAC { background: rgba(34,197,94,.16); color: var(--green); }
+  .badge-PAC, .badge-SYSPROXY { background: rgba(34,197,94,.16); color: var(--green); }
   .badge-TUN { background: rgba(56,189,248,.16); color: var(--blue); }
-  .badge-PAUSED { background: rgba(245,158,11,.16); color: var(--amber); }
+  .badge-PAUSED, .badge-CLEAR, .badge-UNCHANGED { background: rgba(245,158,11,.16); color: var(--amber); }
   .meta { color: var(--muted); font-size: 12px; line-height: 1.45; word-break: break-all; }
 
   .nav {
@@ -521,8 +522,13 @@
   </nav>
 
   <div class="side-footer">
+    <select id="sysProxySelect" style="width:100%;padding:6px 8px;font-size:12px;" onchange="onChangeSysProxyMode()">
+      <option value="clear" data-i18n="spClear">清除系统代理</option>
+      <option value="sysproxy" data-i18n="spFixed">系统代理 (10808)</option>
+      <option value="pac" data-i18n="spPac">PAC 分流</option>
+      <option value="unchanged" data-i18n="spUnchanged">不改变系统代理</option>
+    </select>
     <div class="side-footer-row">
-      <button id="togglePauseBtn" onclick="togglePause()" data-i18n="pausePac">暂停 PAC</button>
       <button class="btn-danger" onclick="shutdownApp()" data-i18n="safeExit">安全退出</button>
     </div>
   </div>
@@ -771,8 +777,15 @@ const I18N = {
     navSettings: "设置与说明",
     connecting: "连接中...",
     modePAC: "PAC 分流中",
+    modeSYSPROXY: "系统代理 (10808)",
     modeTUN: "TUN 已接管",
+    modeCLEAR: "已清除系统代理",
+    modeUNCHANGED: "不改变系统代理",
     modePAUSED: "已暂停 (直连)",
+    spClear: "清除系统代理",
+    spFixed: "系统代理 (10808)",
+    spPac: "PAC 分流",
+    spUnchanged: "不改变系统代理",
     udpSideLabel: "UDP",
     udpSideBypassed: "TUN 自动放行中",
     udpSidePending: "TUN 确认延迟中...",
@@ -817,8 +830,8 @@ const I18N = {
     cfgEmptyAlert: "请输入 v2rayN 根目录路径",
     saveFail: "保存失败",
     guideSummary: "v2rayN 前置检查与使用说明",
-    guide1: "<strong>v2rayN 系统代理设置</strong>：请保持为 <code>不改变系统代理</code>，将系统 PAC 控制权完全交给本工具，避免切节点时覆盖注册表。",
-    guide2: "<strong>模式自动联动</strong>：日常关闭 TUN 时由本工具提供本地 PAC 分流并拦截物理网卡 UDP；开启 v2rayN 的 TUN 模式时，自动清空系统 PAC，并在延迟确认后放行 UDP 规则，由 TUN 接管国内外 UDP。",
+    guide1: "<strong>v2rayN 系统代理设置</strong>：请始终保持为 <code>不改变系统代理</code>，将 Windows 系统代理控制权唯一交给本工具（托盘一键秒切：清除 / 系统代理 10808 / PAC / 不改变），避免重启时覆盖注册表。",
+    guide2: "<strong>模式自动联动</strong>：开 TUN 时自动清除系统代理并在延迟确认后放行 UDP 规则；检测到冲突程序（如 UU）时自动关 TUN 并切换为系统代理（或 PAC），全部退出后自动恢复开启 TUN 并清除系统代理。",
     guide3: "<strong>浏览器扩展</strong>：ZeroOmega 等代理扩展建议禁用或切为「系统代理」；配置好物理网卡 UDP 防火墙后，也可停用 WebRTC 限制扩展。",
     guide4: "<strong>TUN 实时域名调试</strong>：需在 v2rayN 中将 Core 日志等级设为 <code>info</code>，并在 TUN 设置中开启「流量探测 (Sniffing)」，即可自动从 <code>Verror_*.txt</code> 读取嗅探域名。",
     guide5: "<strong>安全退出</strong>：关闭工具时请通过托盘右键或左下角「安全退出」，会自动清理系统 PAC 并恢复因 TUN 临时暂停的 UDP 防火墙规则。",
@@ -857,8 +870,11 @@ const I18N = {
     domainOnly: "仅看域名",
     clear: "清屏",
     hintPAC: "PAC 模式：仅显示经过 Xray 的域名（国内直连站不经过 Xray 故不显示）；若国内站误走代理，点「直连」秒生效。",
-    hintTUN: "TUN 模式：正在读取 Verror 嗅探路由日志（同时显示国内外域名，方便给 v2rayN 调路由）；点「直连/代理」会同步存入 PAC 规则供关 TUN 后使用。",
-    hintPAUSED: "已暂停：系统 PAC 已清空（全直连），点击左下角「恢复自动」重新接管。",
+    hintSYSPROXY: "系统代理 (10808) 模式：所有系统代理流量均进入 Xray 统一分流（与 TUN / WSL 同口径）；点「直连/代理」可一键加入托管块并同步至 v2rayN。",
+    hintTUN: "TUN 模式：正在读取 Verror 嗅探路由日志（同时显示国内外域名，方便给 v2rayN 调路由）；点「直连/代理」会同步存入规则。",
+    hintCLEAR: "已清除系统代理：Windows 注册表代理已清空（直连），可在左下角或托盘随时切回。",
+    hintUNCHANGED: "不改变系统代理：本工具暂不修改 Windows 代理注册表，完全交由其他工具或手动管理。",
+    hintPAUSED: "已暂停：系统代理已清空（全直连）。",
     rulesTitle: "自定义分流规则",
     cnCountPrefix: "geosite 大陆白名单: ",
     cnCountSuffix: " 条",
@@ -924,8 +940,15 @@ const I18N = {
     navSettings: "Settings & Guide",
     connecting: "Connecting...",
     modePAC: "PAC Active",
+    modeSYSPROXY: "System Proxy (10808)",
     modeTUN: "TUN Active",
+    modeCLEAR: "System Proxy Cleared",
+    modeUNCHANGED: "Proxy Unchanged",
     modePAUSED: "Paused (Direct)",
+    spClear: "Clear System Proxy",
+    spFixed: "System Proxy (10808)",
+    spPac: "PAC Proxy",
+    spUnchanged: "Unchanged System Proxy",
     udpSideLabel: "UDP",
     udpSideBypassed: "TUN Auto-Allowed",
     udpSidePending: "TUN Delay Confirm...",
@@ -970,8 +993,8 @@ const I18N = {
     cfgEmptyAlert: "Please enter the v2rayN root directory path.",
     saveFail: "Failed to save",
     guideSummary: "v2rayN Checklist & Usage Guide",
-    guide1: "<strong>v2rayN System Proxy</strong>: Keep it set to <code>Do not change system proxy</code> so v2helper owns the system PAC registry without conflicts.",
-    guide2: "<strong>Auto Mode Switching</strong>: Uses local PAC and blocks physical-NIC UDP when TUN is off; clears system PAC and auto-pauses managed UDP rules after a stability delay when TUN is on.",
+    guide1: "<strong>v2rayN System Proxy</strong>: Always keep it set to <code>Do not change system proxy</code> so v2helper exclusively owns Windows proxy settings (instant tray switch: Clear / System Proxy 10808 / PAC / Unchanged).",
+    guide2: "<strong>Auto Mode Switching</strong>: Clears system proxy and auto-pauses managed UDP rules after delay when TUN is ON. When a conflict app (e.g. UU) runs, auto-disables TUN and enables system proxy (or PAC); restores TUN and clears system proxy on exit.",
     guide3: "<strong>Browser Extensions</strong>: Disable or switch proxy extensions like ZeroOmega to System Proxy. Once physical UDP firewall rules are active, WebRTC limiter extensions can also be turned off.",
     guide4: "<strong>TUN Live Domain Debugging</strong>: Set Core log level to <code>info</code> and enable Traffic Sniffing in v2rayN TUN settings to read sniffed domains from <code>Verror_*.txt</code>.",
     guide5: "<strong>Safe Exit</strong>: Always exit via the tray menu or \"Safe Exit\" button so Windows <code>AutoConfigURL</code> is cleared and any TUN-paused UDP firewall rules are restored automatically.",
@@ -1010,8 +1033,11 @@ const I18N = {
     domainOnly: "Domains only",
     clear: "Clear",
     hintPAC: "PAC mode: Only traffic routed through Xray appears here (bypassed CN sites skip Xray). Click \"Direct\" to bypass misrouted domains immediately.",
-    hintTUN: "TUN mode: Reading sniffed routing logs from Verror (shows both direct & proxy domains for v2rayN debugging). Rule clicks are also saved for PAC mode.",
-    hintPAUSED: "Paused: System PAC is cleared (direct). Click \"Resume Auto\" in the bottom left to re-enable.",
+    hintSYSPROXY: "System Proxy (10808) mode: All system proxy traffic goes through Xray's unified routing table (same as TUN & WSL).",
+    hintTUN: "TUN mode: Reading sniffed routing logs from Verror (shows both direct & proxy domains for v2rayN debugging).",
+    hintCLEAR: "System proxy cleared (direct). Switch back anytime from the tray or bottom-left menu.",
+    hintUNCHANGED: "Unchanged mode: v2helper will not modify Windows proxy registry settings.",
+    hintPAUSED: "Paused: System proxy is cleared (direct).",
     rulesTitle: "Custom Routing Rules",
     cnCountPrefix: "geosite CN Bypass: ",
     cnCountSuffix: "",
@@ -1500,7 +1526,14 @@ function renderStatus() {
     return;
   }
 
-  const modeMap = { PAC: t("modePAC"), TUN: t("modeTUN"), PAUSED: t("modePAUSED") };
+  const modeMap = {
+    PAC: t("modePAC"),
+    SYSPROXY: t("modeSYSPROXY"),
+    TUN: t("modeTUN"),
+    CLEAR: t("modeCLEAR"),
+    UNCHANGED: t("modeUNCHANGED"),
+    PAUSED: t("modePAUSED")
+  };
   badge.textContent = modeMap[mode] || mode;
   badge.className = "badge badge-" + mode;
   dot.className = "brand-dot " + mode;
@@ -1541,12 +1574,23 @@ function renderStatus() {
     renderStatsBar();
   }
 
-  document.getElementById("togglePauseBtn").textContent =
-    statusData.manual_paused ? t("resumeAuto") : t("pausePac");
+  const spSel = document.getElementById("sysProxySelect");
+  if (spSel && statusData.sys_proxy_mode && document.activeElement !== spSel) {
+    spSel.value = statusData.sys_proxy_mode;
+  }
 
   if (mode === "TUN") {
     logHint.className = "hint hint-blue";
     logHint.textContent = t("hintTUN");
+  } else if (mode === "SYSPROXY") {
+    logHint.className = "hint hint-green";
+    logHint.textContent = t("hintSYSPROXY");
+  } else if (mode === "CLEAR") {
+    logHint.className = "hint hint-amber";
+    logHint.textContent = t("hintCLEAR");
+  } else if (mode === "UNCHANGED") {
+    logHint.className = "hint hint-amber";
+    logHint.textContent = t("hintUNCHANGED");
   } else if (mode === "PAUSED") {
     logHint.className = "hint hint-amber";
     logHint.textContent = t("hintPAUSED");
@@ -1725,11 +1769,13 @@ function addManual(listName) {
   input.value = "";
 }
 
-async function togglePause() {
-  await fetch("/api/mode", {
+async function onChangeSysProxyMode() {
+  const spSel = document.getElementById("sysProxySelect");
+  if (!spSel) return;
+  await fetch("/api/sysproxy", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ paused: !statusData.manual_paused })
+    body: JSON.stringify({ mode: spSel.value })
   });
   fetchStatus();
 }

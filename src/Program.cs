@@ -43,6 +43,8 @@ public class AppConfig
     [JsonPropertyName("tun_conflict_apps")] public List<string> TunConflictApps { get; set; } = ["uu.exe"];
     [JsonPropertyName("tun_conflict_nic_keywords")] public List<string> TunConflictNicKeywords { get; set; } = ["uu", "netease", "leigod", "qiyou", "xunyou", "biubiu"];
     [JsonPropertyName("xray_stats_url")] public string XrayStatsUrl { get; set; } = "";
+    [JsonPropertyName("default_non_tun_proxy_mode")] public string DefaultNonTunProxyMode { get; set; } = "sysproxy";
+    [JsonPropertyName("sys_proxy_unchanged")] public bool SysProxyUnchanged { get; set; } = false;
 }
 
 public class RulesData
@@ -123,6 +125,10 @@ public class HelperState
     public XrayStatsService XrayStats { get; } = new();
 
     public string CurrentMode { get; private set; } = "INIT";
+    public string SysProxyMode { get; private set; } = "clear";
+    private bool _lastTunForProxy;
+    private bool _tunProxyBaselineInit;
+    private bool _manualClearOverride;
     public string CurrentLogFile { get; private set; } = "";
     public long CurrentLogUpdatedAtMs { get; private set; }
     private string _selectedLogFile = "";
@@ -694,7 +700,7 @@ public class HelperState
             PacScript = GeoSiteAndBloom.BuildPacScript(
                 Cfg.ProxyHost, Cfg.ProxyPort, mergedProxy, mergedDirect, _bfM, _bfK, _bfB64);
             PacSizeKb = Encoding.UTF8.GetByteCount(PacScript) / 1024.0;
-            if (applyRegistry && CurrentMode == "PAC")
+            if (applyRegistry && SysProxyMode == "pac")
                 SystemServices.SetSystemPac(PacUrl);
         }
     }
@@ -856,9 +862,12 @@ public class HelperState
                                 _lastConflictActionTick = Environment.TickCount64;
                             }
                             string appText = string.Join(", ", runningConflictApps);
+                            string fallbackLabel = NormalizeNonTunMode(Cfg.DefaultNonTunProxyMode) == "pac"
+                                ? L10n.T("PAC 分流", "PAC mode")
+                                : L10n.T($"系统代理 ({Cfg.ProxyPort})", $"system proxy ({Cfg.ProxyPort})");
                             AddFwNotice(L10n.T(
-                                $"检测到 {appText} 启动，已自动关闭 v2rayN TUN 模式（退出后恢复）",
-                                $"Detected {appText}; auto-disabled v2rayN TUN mode (will restore on exit)"));
+                                $"检测到 {appText} 启动，已自动关闭 v2rayN TUN 模式并切换为{fallbackLabel}（退出后恢复 TUN）",
+                                $"Detected {appText}; auto-disabled v2rayN TUN and switched to {fallbackLabel} (restores TUN on exit)"));
                         }
                     }
                 }
@@ -876,8 +885,8 @@ public class HelperState
                                 _lastConflictActionTick = Environment.TickCount64;
                             }
                             AddFwNotice(L10n.T(
-                                "冲突程序已全部退出，已自动恢复开启 v2rayN TUN 模式",
-                                "All conflict apps exited; auto-restored v2rayN TUN mode"));
+                                "冲突程序已全部退出，已自动恢复开启 v2rayN TUN 模式并清除系统代理",
+                                "All conflict apps exited; auto-restored v2rayN TUN mode and cleared system proxy"));
                         }
                     }
                 }
@@ -891,16 +900,123 @@ public class HelperState
         }
     }
 
+    private static string NormalizeNonTunMode(string? raw)
+    {
+        string m = (raw ?? "").Trim().ToLowerInvariant();
+        return m == "pac" ? "pac" : "sysproxy";
+    }
+
+    public void SetSystemProxyModeManual(string rawMode)
+    {
+        string m = (rawMode ?? "").Trim().ToLowerInvariant();
+        if (m != "clear" && m != "sysproxy" && m != "pac" && m != "unchanged")
+            m = "sysproxy";
+
+        lock (_lock)
+        {
+            if (m == "unchanged")
+            {
+                Cfg.SysProxyUnchanged = true;
+                ManualPaused = false;
+                _manualClearOverride = false;
+                SysProxyMode = "unchanged";
+                CurrentMode = TunActive ? "TUN" : "UNCHANGED";
+                SaveConfig();
+                return;
+            }
+
+            Cfg.SysProxyUnchanged = false;
+            if (m == "clear")
+            {
+                ManualPaused = true;
+                _manualClearOverride = true;
+                SysProxyMode = "clear";
+                CurrentMode = TunActive ? "TUN" : "CLEAR";
+                SaveConfig();
+                SystemServices.ClearSystemProxy();
+            }
+            else if (m == "sysproxy")
+            {
+                ManualPaused = false;
+                _manualClearOverride = false;
+                Cfg.DefaultNonTunProxyMode = "sysproxy";
+                SysProxyMode = "sysproxy";
+                CurrentMode = TunActive ? "TUN" : "SYSPROXY";
+                SaveConfig();
+                SystemServices.SetSystemFixedProxy(Cfg.ProxyHost, Cfg.ProxyPort);
+            }
+            else if (m == "pac")
+            {
+                ManualPaused = false;
+                _manualClearOverride = false;
+                Cfg.DefaultNonTunProxyMode = "pac";
+                SysProxyMode = "pac";
+                CurrentMode = TunActive ? "TUN" : "PAC";
+                SaveConfig();
+                SystemServices.SetSystemPac(PacUrl);
+            }
+        }
+    }
+
+    public void CleanupSystemProxyOnExit()
+    {
+        bool unchanged;
+        lock (_lock) unchanged = Cfg.SysProxyUnchanged || SysProxyMode == "unchanged";
+        if (!unchanged)
+            SystemServices.ClearSystemProxy();
+    }
+
     public void SyncMode(bool forceApply = false)
     {
         lock (_lock)
         {
-            string target = ManualPaused ? "PAUSED" : (TunActive ? "TUN" : "PAC");
-            if (target != CurrentMode || forceApply)
+            if (Cfg.SysProxyUnchanged)
             {
-                CurrentMode = target;
-                if (target == "PAC") SystemServices.SetSystemPac(PacUrl);
-                else SystemServices.ClearSystemPac();
+                SysProxyMode = "unchanged";
+                CurrentMode = TunActive ? "TUN" : "UNCHANGED";
+                return;
+            }
+
+            bool tunChanged = !_tunProxyBaselineInit || TunActive != _lastTunForProxy;
+            if (tunChanged)
+            {
+                _manualClearOverride = false;
+                ManualPaused = false;
+                _lastTunForProxy = TunActive;
+                _tunProxyBaselineInit = true;
+            }
+
+            string targetSys;
+            if (TunActive)
+            {
+                targetSys = tunChanged ? "clear" : (SysProxyMode is "sysproxy" or "pac" ? SysProxyMode : "clear");
+            }
+            else if (_manualClearOverride || ManualPaused)
+            {
+                targetSys = "clear";
+            }
+            else
+            {
+                targetSys = NormalizeNonTunMode(Cfg.DefaultNonTunProxyMode);
+            }
+
+            string targetMode = TunActive ? "TUN" : targetSys switch
+            {
+                "sysproxy" => "SYSPROXY",
+                "pac" => "PAC",
+                _ => "CLEAR"
+            };
+
+            if (targetSys != SysProxyMode || targetMode != CurrentMode || forceApply)
+            {
+                SysProxyMode = targetSys;
+                CurrentMode = targetMode;
+                if (targetSys == "sysproxy")
+                    SystemServices.SetSystemFixedProxy(Cfg.ProxyHost, Cfg.ProxyPort);
+                else if (targetSys == "pac")
+                    SystemServices.SetSystemPac(PacUrl);
+                else
+                    SystemServices.ClearSystemProxy();
             }
         }
     }
@@ -1512,6 +1628,8 @@ public class HelperState
             return new
             {
                 mode = CurrentMode,
+                sys_proxy_mode = SysProxyMode,
+                default_non_tun_proxy_mode = NormalizeNonTunMode(Cfg.DefaultNonTunProxyMode),
                 manual_paused = ManualPaused,
                 tun_active = TunActive,
                 tun_interfaces = TunInterfaces.ToList(),
@@ -1613,7 +1731,7 @@ internal static class Program
             state.XrayStats.MarkStaleAndFlush();
             state.XrayStats.Dispose();
             state.RestoreAutoPausedFwRules("process_exit", allowUac: false);
-            SystemServices.ClearSystemPac();
+            state.CleanupSystemProxyOnExit();
         };
 
         var builder = WebApplication.CreateBuilder();
@@ -1631,7 +1749,7 @@ internal static class Program
             state.XrayStats.MarkStaleAndFlush();
             state.XrayStats.Dispose();
             state.RestoreAutoPausedFwRules("shutdown", allowUac: false);
-            SystemServices.ClearSystemPac();
+            state.CleanupSystemProxyOnExit();
             _ = app.StopAsync();
             uiSync.Post(_ =>
             {
@@ -1764,8 +1882,14 @@ internal static class Program
         app.MapPost("/api/mode", async (HttpContext ctx) =>
         {
             var body = await JsonSerializer.DeserializeAsync<Dictionary<string, JsonElement>>(ctx.Request.Body);
-            state.ManualPaused = body != null && body.TryGetValue("paused", out var v) && v.GetBoolean();
-            state.SyncMode(forceApply: true);
+            bool paused = body != null && body.TryGetValue("paused", out var v) && v.GetBoolean();
+            state.SetSystemProxyModeManual(paused ? "clear" : state.Cfg.DefaultNonTunProxyMode);
+            return Results.Json(state.StatusDto());
+        });
+        app.MapPost("/api/sysproxy", async (HttpContext ctx) =>
+        {
+            var body = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(ctx.Request.Body);
+            state.SetSystemProxyModeManual(body?.GetValueOrDefault("mode") ?? "sysproxy");
             return Results.Json(state.StatusDto());
         });
         app.MapPost("/api/firewall", async (HttpContext ctx) =>
@@ -1850,6 +1974,23 @@ internal static class Program
         var menu = new ContextMenuStrip();
         var nodeSep = new ToolStripSeparator();
         var routingSep = new ToolStripSeparator();
+        var sysProxyClearItem = new ToolStripMenuItem(
+            L10n.T("清除系统代理", "Clear System Proxy"),
+            null,
+            (_, _) => state.SetSystemProxyModeManual("clear"));
+        var sysProxyFixedItem = new ToolStripMenuItem(
+            L10n.T($"系统代理 ({state.Cfg.ProxyPort})", $"System Proxy ({state.Cfg.ProxyPort})"),
+            null,
+            (_, _) => state.SetSystemProxyModeManual("sysproxy"));
+        var sysProxyPacItem = new ToolStripMenuItem(
+            L10n.T("PAC 分流", "PAC Proxy"),
+            null,
+            (_, _) => state.SetSystemProxyModeManual("pac"));
+        var sysProxyUnchangedItem = new ToolStripMenuItem(
+            L10n.T("不改变系统代理", "Unchanged System Proxy"),
+            null,
+            (_, _) => state.SetSystemProxyModeManual("unchanged"));
+        var proxySep = new ToolStripSeparator();
         var recentAlertItem = new ToolStripMenuItem("", null, (_, _) => SystemServices.OpenInBrowser(errorLogUrl))
         {
             Visible = false
@@ -1867,14 +2008,6 @@ internal static class Program
             L10n.T("开启 TUN 模式", "Enable TUN Mode"),
             null,
             (_, _) => _ = Task.Run(() => state.ToggleV2RayNTunManual()));
-        var pauseItem = new ToolStripMenuItem(
-            L10n.T("暂停 PAC", "Pause PAC"),
-            null,
-            (_, _) =>
-            {
-                state.ManualPaused = !state.ManualPaused;
-                state.SyncMode(forceApply: true);
-            });
         var openItem = new ToolStripMenuItem(
             L10n.T("打开控制台 (浏览器)", "Open Console (Browser)"),
             null,
@@ -1885,7 +2018,21 @@ internal static class Program
             null,
             (_, _) => ShutdownAll());
 
-        menu.Items.AddRange([nodeSep, routingSep, recentAlertItem, testLatencyItem, tunItem, pauseItem, openItem, exitSep, exitItem]);
+        menu.Items.AddRange([
+            nodeSep,
+            routingSep,
+            sysProxyClearItem,
+            sysProxyFixedItem,
+            sysProxyPacItem,
+            sysProxyUnchangedItem,
+            proxySep,
+            recentAlertItem,
+            testLatencyItem,
+            tunItem,
+            openItem,
+            exitSep,
+            exitItem
+        ]);
 
         var dynamicNodeItems = new List<ToolStripItem>();
         var nodeMenuItems = new List<(ToolStripMenuItem Item, V2NodeInfo Node)>();
@@ -2090,9 +2237,10 @@ internal static class Program
             tunItem.Text = state.TunActive
                 ? L10n.T("关闭 TUN 模式", "Disable TUN Mode")
                 : L10n.T("开启 TUN 模式", "Enable TUN Mode");
-            pauseItem.Text = state.ManualPaused
-                ? L10n.T("恢复自动 PAC", "Resume Auto PAC")
-                : L10n.T("暂停 PAC", "Pause PAC");
+            sysProxyClearItem.Checked = state.SysProxyMode == "clear";
+            sysProxyFixedItem.Checked = state.SysProxyMode == "sysproxy";
+            sysProxyPacItem.Checked = state.SysProxyMode == "pac";
+            sysProxyUnchangedItem.Checked = state.SysProxyMode == "unchanged";
 
             // 严禁阻塞 UI 线程：菜单展开先用缓存渲染，后台按需触发真延迟刷新
             if (state.LatencyProbe.NeedsBackgroundRefresh(lastNodeIds))
@@ -2127,7 +2275,7 @@ internal static class Program
         state.XrayStats.MarkStaleAndFlush();
         state.XrayStats.Dispose();
         state.RestoreAutoPausedFwRules("exit", allowUac: false);
-        SystemServices.ClearSystemPac();
+        state.CleanupSystemProxyOnExit();
     }
 
     private static async Task ServeIndex(HttpContext ctx, HelperState state)
