@@ -39,9 +39,19 @@ public record V2RoutingInfo(
     int Sort,
     bool IsActive);
 
+public record V2ActiveRoutingDomains(
+    string RoutingId,
+    string RoutingRemarks,
+    List<string> ExternalProxyDomains,
+    List<string> ExternalDirectDomains,
+    List<string> ManagedProxyDomains,
+    List<string> ManagedDirectDomains);
+
 public static class SystemServices
 {
     public const string FwPrefix = "V2Helper_NoPhysUDP_";
+    public const string ManagedProxyRemark = "v2helper_force_proxy";
+    public const string ManagedDirectRemark = "v2helper_force_direct";
     private const string RegPath = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
     private static readonly string[] IgnoreNicKeywords =
@@ -734,6 +744,407 @@ public static class SystemServices
             });
 
             return (true, "ok");
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private static string? NormalizeRoutingDomainToken(string raw)
+    {
+        string s = (raw ?? "").Trim();
+        if (string.IsNullOrEmpty(s)) return null;
+
+        if (s.StartsWith("geosite:", StringComparison.OrdinalIgnoreCase) ||
+            s.StartsWith("ext:", StringComparison.OrdinalIgnoreCase) ||
+            s.StartsWith("regexp:", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (s.StartsWith("domain:", StringComparison.OrdinalIgnoreCase))
+            s = s[7..];
+        else if (s.StartsWith("full:", StringComparison.OrdinalIgnoreCase))
+            s = s[5..];
+
+        s = s.Trim().Trim('.').ToLowerInvariant();
+        if (string.IsNullOrEmpty(s) || !s.Contains('.') ||
+            s.Contains(' ') || s.Contains('/') || s.Contains(':'))
+        {
+            return null;
+        }
+
+        return s;
+    }
+
+    public static V2ActiveRoutingDomains ReadActiveV2RayNRoutingDomains(string v2raynDir)
+    {
+        var empty = new V2ActiveRoutingDomains("", "", [], [], [], []);
+        if (string.IsNullOrWhiteSpace(v2raynDir)) return empty;
+
+        string cfgPath = Path.Combine(v2raynDir, "guiConfigs", "guiNConfig.json");
+        string dbPath = Path.Combine(v2raynDir, "guiConfigs", "guiNDB.db");
+        if (!File.Exists(dbPath)) return empty;
+
+        string fallbackId = "";
+        if (File.Exists(cfgPath))
+        {
+            try
+            {
+                var root = JsonNode.Parse(File.ReadAllText(cfgPath, Encoding.UTF8)) as JsonObject;
+                var rb = (root?["RoutingBasicItem"] ?? root?["routingBasicItem"]) as JsonObject;
+                fallbackId = (rb?["RoutingIndexId"] ?? rb?["routingIndexId"])?.GetValue<string>()?.Trim() ?? "";
+            }
+            catch { }
+        }
+
+        string tmpDb = Path.Combine(Path.GetTempPath(), $"v2helper_guiNDB_rtread_{Environment.ProcessId}_{Guid.NewGuid():N}.db");
+        try
+        {
+            File.Copy(dbPath, tmpDb, overwrite: true);
+            foreach (var suffix in new[] { "-wal", "-shm" })
+            {
+                try
+                {
+                    if (File.Exists(dbPath + suffix))
+                        File.Copy(dbPath + suffix, tmpDb + suffix, overwrite: true);
+                }
+                catch { }
+            }
+
+            string routingId = "";
+            string routingRemarks = "";
+            string ruleSetJson = "";
+
+            using (var con = new SqliteConnection($"Data Source={tmpDb};Mode=ReadOnly;Pooling=False"))
+            {
+                con.Open();
+                using (var cmd = con.CreateCommand())
+                {
+                    cmd.CommandText =
+                        "SELECT id, remarks, ruleSet FROM RoutingItem " +
+                        "WHERE COALESCE(locked, 0) = 0 AND COALESCE(IsActive, 0) != 0 " +
+                        "LIMIT 1";
+                    using var r = cmd.ExecuteReader();
+                    if (r.Read())
+                    {
+                        routingId = r.IsDBNull(0) ? "" : (r.GetValue(0)?.ToString()?.Trim() ?? "");
+                        routingRemarks = r.IsDBNull(1) ? "" : (r.GetValue(1)?.ToString()?.Trim() ?? "");
+                        ruleSetJson = r.IsDBNull(2) ? "" : (r.GetValue(2)?.ToString() ?? "");
+                    }
+                }
+
+                if (string.IsNullOrEmpty(routingId) && !string.IsNullOrEmpty(fallbackId))
+                {
+                    using var cmd = con.CreateCommand();
+                    cmd.CommandText = "SELECT id, remarks, ruleSet FROM RoutingItem WHERE id = $id LIMIT 1";
+                    cmd.Parameters.AddWithValue("$id", fallbackId);
+                    using var r = cmd.ExecuteReader();
+                    if (r.Read())
+                    {
+                        routingId = r.IsDBNull(0) ? "" : (r.GetValue(0)?.ToString()?.Trim() ?? "");
+                        routingRemarks = r.IsDBNull(1) ? "" : (r.GetValue(1)?.ToString()?.Trim() ?? "");
+                        ruleSetJson = r.IsDBNull(2) ? "" : (r.GetValue(2)?.ToString() ?? "");
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(routingId) || string.IsNullOrWhiteSpace(ruleSetJson))
+                return new V2ActiveRoutingDomains(routingId, routingRemarks, [], [], [], []);
+
+            var extProxy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var extDirect = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var managedProxy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var managedDirect = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            var arr = JsonNode.Parse(ruleSetJson) as JsonArray;
+            if (arr != null)
+            {
+                foreach (var node in arr)
+                {
+                    if (node is not JsonObject obj) continue;
+                    var enabledNode = obj["Enabled"] ?? obj["enabled"];
+                    if (enabledNode != null)
+                    {
+                        try
+                        {
+                            if (!enabledNode.GetValue<bool>()) continue;
+                        }
+                        catch { }
+                    }
+
+                    string remarks = (obj["Remarks"] ?? obj["remarks"])?.GetValue<string>()?.Trim() ?? "";
+                    string outbound = (obj["OutboundTag"] ?? obj["outboundTag"])?.GetValue<string>()?.Trim() ?? "";
+                    var domainArr = (obj["Domain"] ?? obj["domain"]) as JsonArray;
+                    if (domainArr == null || domainArr.Count == 0) continue;
+
+                    bool isManagedProxy = remarks.Equals(ManagedProxyRemark, StringComparison.OrdinalIgnoreCase);
+                    bool isManagedDirect = remarks.Equals(ManagedDirectRemark, StringComparison.OrdinalIgnoreCase);
+
+                    foreach (var dNode in domainArr)
+                    {
+                        string? rawTok = dNode?.GetValue<string>();
+                        if (string.IsNullOrWhiteSpace(rawTok)) continue;
+                        string? dom = NormalizeRoutingDomainToken(rawTok);
+                        if (string.IsNullOrEmpty(dom)) continue;
+
+                        if (isManagedProxy) managedProxy.Add(dom);
+                        else if (isManagedDirect) managedDirect.Add(dom);
+                        else if (outbound.Equals("proxy", StringComparison.OrdinalIgnoreCase)) extProxy.Add(dom);
+                        else if (outbound.Equals("direct", StringComparison.OrdinalIgnoreCase)) extDirect.Add(dom);
+                    }
+                }
+            }
+
+            return new V2ActiveRoutingDomains(
+                routingId,
+                routingRemarks,
+                extProxy.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
+                extDirect.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
+                managedProxy.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList(),
+                managedDirect.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList());
+        }
+        catch
+        {
+            return empty;
+        }
+        finally
+        {
+            foreach (var suffix in new[] { "", "-wal", "-shm" })
+            {
+                try { if (File.Exists(tmpDb + suffix)) File.Delete(tmpDb + suffix); } catch { }
+            }
+        }
+    }
+
+    private static bool IsLeadingProtectedRule(JsonObject obj)
+    {
+        var procArr = (obj["Process"] ?? obj["process"]) as JsonArray;
+        var domArr = (obj["Domain"] ?? obj["domain"]) as JsonArray;
+        var ipArr = (obj["Ip"] ?? obj["ip"]) as JsonArray;
+
+        bool hasProc = procArr != null && procArr.Count > 0;
+        bool hasDom = domArr != null && domArr.Count > 0;
+        bool hasIp = ipArr != null && ipArr.Count > 0;
+
+        if (hasProc && !hasDom && !hasIp) return true;
+
+        if (ipArr != null)
+        {
+            foreach (var it in ipArr)
+            {
+                string? s = it?.GetValue<string>()?.Trim();
+                if (string.Equals(s, "geoip:private", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        if (domArr != null)
+        {
+            foreach (var it in domArr)
+            {
+                string? s = it?.GetValue<string>()?.Trim();
+                if (string.Equals(s, "geosite:private", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string GenerateNumericRuleId()
+    {
+        Span<byte> buf = stackalloc byte[8];
+        RandomNumberGenerator.Fill(buf);
+        ulong v = BitConverter.ToUInt64(buf) % 9_000_000_000_000_000_000UL + 1_000_000_000_000_000_000UL;
+        return v.ToString();
+    }
+
+    public static (bool Ok, string Message) SyncManagedRulesToV2RayNRoutingAndRestart(
+        string v2raynDir,
+        List<string> forceProxy,
+        List<string> forceDirect)
+    {
+        if (string.IsNullOrWhiteSpace(v2raynDir) || !Directory.Exists(v2raynDir))
+            return (false, L10n.T("未配置有效的 v2rayN 目录", "Valid v2rayN directory is not configured."));
+
+        string dbPath = Path.Combine(v2raynDir, "guiConfigs", "guiNDB.db");
+        string exePath = Path.Combine(v2raynDir, "v2rayN.exe");
+        if (!File.Exists(dbPath) || !File.Exists(exePath))
+            return (false, L10n.T("未找到 v2rayN 数据库或主程序", "v2rayN database or executable not found."));
+
+        try
+        {
+            var v2Procs = Process.GetProcessesByName("v2rayN");
+            foreach (var p in v2Procs)
+            {
+                try { p.CloseMainWindow(); } catch { }
+            }
+            foreach (var p in v2Procs)
+            {
+                try
+                {
+                    if (!p.HasExited && !p.WaitForExit(3000))
+                    {
+                        p.Kill(entireProcessTree: true);
+                        p.WaitForExit(2000);
+                    }
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+
+            string normDir = Path.GetFullPath(v2raynDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            foreach (var coreName in new[] { "sing-box", "xray" })
+            {
+                foreach (var p in Process.GetProcessesByName(coreName))
+                {
+                    try
+                    {
+                        string? modPath = p.MainModule?.FileName;
+                        if (!string.IsNullOrEmpty(modPath) &&
+                            Path.GetFullPath(modPath).StartsWith(normDir, StringComparison.OrdinalIgnoreCase))
+                        {
+                            p.Kill(entireProcessTree: true);
+                            p.WaitForExit(1500);
+                        }
+                    }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+            }
+
+            Thread.Sleep(350);
+
+            string routingRemarks = "";
+            using (var con = new SqliteConnection($"Data Source={dbPath};Pooling=False"))
+            {
+                con.Open();
+                using var tx = con.BeginTransaction();
+
+                string routingId = "";
+                string ruleSetJson = "";
+                using (var selCmd = con.CreateCommand())
+                {
+                    selCmd.Transaction = tx;
+                    selCmd.CommandText =
+                        "SELECT id, remarks, ruleSet FROM RoutingItem " +
+                        "WHERE COALESCE(locked, 0) = 0 AND COALESCE(IsActive, 0) != 0 " +
+                        "LIMIT 1";
+                    using var r = selCmd.ExecuteReader();
+                    if (r.Read())
+                    {
+                        routingId = r.IsDBNull(0) ? "" : (r.GetValue(0)?.ToString()?.Trim() ?? "");
+                        routingRemarks = r.IsDBNull(1) ? "" : (r.GetValue(1)?.ToString()?.Trim() ?? "");
+                        ruleSetJson = r.IsDBNull(2) ? "" : (r.GetValue(2)?.ToString() ?? "");
+                    }
+                }
+
+                if (string.IsNullOrEmpty(routingId))
+                    return (false, L10n.T("未找到当前激活的 v2rayN 路由规则", "No active v2rayN routing item found."));
+
+                JsonArray arr;
+                try
+                {
+                    arr = JsonNode.Parse(string.IsNullOrWhiteSpace(ruleSetJson) ? "[]" : ruleSetJson) as JsonArray
+                          ?? new JsonArray();
+                }
+                catch
+                {
+                    arr = new JsonArray();
+                }
+
+                var kept = new List<JsonNode?>();
+                foreach (var node in arr)
+                {
+                    if (node is JsonObject obj)
+                    {
+                        string rem = (obj["Remarks"] ?? obj["remarks"])?.GetValue<string>()?.Trim() ?? "";
+                        if (rem.Equals(ManagedProxyRemark, StringComparison.OrdinalIgnoreCase) ||
+                            rem.Equals(ManagedDirectRemark, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                    }
+                    kept.Add(node?.DeepClone());
+                }
+
+                int insertIdx = 0;
+                while (insertIdx < kept.Count && kept[insertIdx] is JsonObject leadObj && IsLeadingProtectedRule(leadObj))
+                {
+                    insertIdx++;
+                }
+
+                var proxyTokens = forceProxy
+                    .Select(NormalizeRoutingDomainToken)
+                    .Where(d => !string.IsNullOrEmpty(d))
+                    .Cast<string>()
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Select(d => $"domain:{d}")
+                    .ToList();
+
+                var directTokens = forceDirect
+                    .Select(NormalizeRoutingDomainToken)
+                    .Where(d => !string.IsNullOrEmpty(d))
+                    .Cast<string>()
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Select(d => $"domain:{d}")
+                    .ToList();
+
+                var newArr = new JsonArray();
+                for (int i = 0; i < insertIdx; i++)
+                    newArr.Add(kept[i]);
+
+                if (proxyTokens.Count > 0)
+                {
+                    var domArr = new JsonArray();
+                    foreach (var tok in proxyTokens) domArr.Add(tok);
+                    newArr.Add(new JsonObject
+                    {
+                        ["Id"] = GenerateNumericRuleId(),
+                        ["OutboundTag"] = "proxy",
+                        ["Domain"] = domArr,
+                        ["Enabled"] = true,
+                        ["Remarks"] = ManagedProxyRemark
+                    });
+                }
+
+                if (directTokens.Count > 0)
+                {
+                    var domArr = new JsonArray();
+                    foreach (var tok in directTokens) domArr.Add(tok);
+                    newArr.Add(new JsonObject
+                    {
+                        ["Id"] = GenerateNumericRuleId(),
+                        ["OutboundTag"] = "direct",
+                        ["Domain"] = domArr,
+                        ["Enabled"] = true,
+                        ["Remarks"] = ManagedDirectRemark
+                    });
+                }
+
+                for (int i = insertIdx; i < kept.Count; i++)
+                    newArr.Add(kept[i]);
+
+                using var updCmd = con.CreateCommand();
+                updCmd.Transaction = tx;
+                updCmd.CommandText = "UPDATE RoutingItem SET ruleSet = $rs, ruleNum = $rn WHERE id = $id";
+                updCmd.Parameters.AddWithValue("$rs", newArr.ToJsonString());
+                updCmd.Parameters.AddWithValue("$rn", newArr.Count);
+                updCmd.Parameters.AddWithValue("$id", routingId);
+                updCmd.ExecuteNonQuery();
+
+                tx.Commit();
+            }
+
+            Process.Start(new ProcessStartInfo(exePath)
+            {
+                UseShellExecute = true,
+                WorkingDirectory = v2raynDir
+            });
+
+            return (true, string.IsNullOrEmpty(routingRemarks) ? "ok" : routingRemarks);
         }
         catch (Exception ex)
         {

@@ -371,6 +371,88 @@
     color: var(--text); font-family: Consolas, monospace; font-size: 12px;
   }
 
+  .row-error {
+    background: rgba(239,68,68,.09);
+    border-left: 3px solid var(--red);
+  }
+  .row-warn {
+    background: rgba(245,158,11,.08);
+    border-left: 3px solid var(--amber);
+  }
+  .row-raw {
+    color: var(--muted);
+    font-family: Consolas, monospace;
+    font-size: 12px;
+  }
+  .raw-text {
+    flex: 1;
+    min-width: 0;
+    font-family: Consolas, monospace;
+    font-size: 12px;
+    color: var(--muted);
+    word-break: break-all;
+    white-space: pre-wrap;
+  }
+  .speed-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    margin-bottom: 10px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    flex-shrink: 0;
+  }
+  .speed-metric {
+    font-family: Consolas, monospace;
+    font-size: 13px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .speed-up { color: var(--amber); }
+  .speed-down { color: var(--green); }
+  .speed-mode {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(148,163,184,.16);
+    color: var(--muted);
+  }
+  .speed-mode.XRAY { background: rgba(34,197,94,.16); color: var(--green); }
+  .speed-mode.TUN { background: rgba(56,189,248,.16); color: var(--blue); }
+  .speed-mode.IDLE { background: rgba(245,158,11,.16); color: var(--amber); }
+  .speed-mode.STALE { background: rgba(239,68,68,.16); color: var(--red); }
+  .log-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .log-toolbar select {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  .alert-pill {
+    display: none;
+    cursor: pointer;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    background: rgba(239,68,68,.16);
+    color: var(--red);
+    border: 1px solid rgba(239,68,68,.35);
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .alert-pill.show { display: inline-block; }
+
   /* 窄屏自动切为顶部导航 */
   @media (max-width: 780px) {
     body { flex-direction: column; overflow: auto; }
@@ -432,19 +514,59 @@
 <!-- 右侧主工作区 -->
 <main class="main">
 
+  <!-- 顶部实时代理网速条 -->
+  <div class="speed-bar">
+    <span class="meta" data-i18n="speedLabel">代理实时网速</span>
+    <span class="speed-metric speed-up">↑ <span id="speedUpVal">--</span></span>
+    <span class="speed-metric speed-down">↓ <span id="speedDownVal">--</span></span>
+    <span id="speedModeBadge" class="speed-mode STALE">STALE</span>
+    <span id="speedNote" class="meta"></span>
+    <div class="spacer"></div>
+    <button id="topAlertPill" class="alert-pill" onclick="jumpToErrorLogs()" title=""></button>
+  </div>
+
   <!-- 视图 1：实时域名流 -->
   <section id="view-logs" class="view active">
     <div class="view-header">
       <span class="view-title" data-i18n="streamTitle">实时 Xray 域名流</span>
-      <input id="filterInput" type="text" data-i18n-placeholder="filterPlaceholder" placeholder="过滤域名..." style="width:210px;padding:6px 10px;font-size:12.5px;" oninput="renderLogs()" />
+      <select id="logFileSelect" style="max-width:280px;padding:5px 8px;font-size:12px;" onchange="onChangeLogFile()"></select>
+      <span id="logFileMeta" class="meta"></span>
+      <div class="spacer"></div>
+      <button onclick="openLogDir()" data-i18n="openLogDir">打开 guiLogs 目录</button>
+      <button id="pauseScrollBtn" onclick="togglePauseScroll()" data-i18n="pauseScroll">暂停滚动</button>
+      <button onclick="copyFilteredLogs()" data-i18n="copyFiltered">复制筛选</button>
+      <button onclick="exportFilteredLogs()" data-i18n="exportFiltered">导出片段</button>
+      <button onclick="clearLogs()" data-i18n="clear">清屏</button>
+    </div>
+
+    <div class="log-toolbar">
+      <input id="filterInput" type="text" data-i18n-placeholder="filterPlaceholder" placeholder="过滤域名/关键词/原文..." style="width:220px;padding:6px 10px;font-size:12.5px;" oninput="renderLogs()" />
+      <select id="protoFilter" onchange="renderLogs()">
+        <option value="ALL" data-i18n="protoAll">协议: 全部</option>
+        <option value="TCP">TCP</option>
+        <option value="UDP">UDP</option>
+        <option value="HTTP">HTTP</option>
+        <option value="HTTPS">HTTPS</option>
+        <option value="RAW">RAW</option>
+      </select>
+      <select id="levelFilter" onchange="renderLogs()">
+        <option value="ALL" data-i18n="levelAll">级别/出站: 全部</option>
+        <option value="error" data-i18n="levelError">仅错误 (error)</option>
+        <option value="warn" data-i18n="levelWarn">仅警告 (warn)</option>
+        <option value="proxy">proxy</option>
+        <option value="direct">direct</option>
+        <option value="block">block</option>
+        <option value="raw" data-i18n="levelRaw">原始未解析 (RAW)</option>
+      </select>
       <label class="meta" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
         <input id="rootMode" type="checkbox" checked /> <span data-i18n="rootDomain">一键加根域名</span>
       </label>
       <label class="meta" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
         <input id="domainOnly" type="checkbox" checked onchange="renderLogs()" /> <span data-i18n="domainOnly">仅看域名</span>
       </label>
-      <div class="spacer"></div>
-      <button onclick="clearLogs()" data-i18n="clear">清屏</button>
+      <label class="meta" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+        <input id="dedupMode" type="checkbox" checked onchange="renderLogs()" /> <span data-i18n="dedupMode">去重域名</span>
+      </label>
     </div>
 
     <div id="logHint" class="hint hint-green"></div>
@@ -472,8 +594,10 @@
   <section id="view-rules" class="view">
     <div class="view-header">
       <span class="view-title" data-i18n="rulesTitle">自定义分流规则</span>
+      <span id="v2SyncBadge" class="tag">-</span>
       <div class="spacer"></div>
       <span id="cnCount" class="tag tag-direct">-</span>
+      <button id="syncV2RulesBtn" class="btn-proxy" onclick="syncRulesToV2RayN()" data-i18n="syncToV2Btn">同步到 v2rayN 路由</button>
     </div>
     <div class="bar">
       <input id="manualInput" type="text" data-i18n-placeholder="manualPlaceholder" placeholder="粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名..." />
@@ -485,10 +609,18 @@
       <div class="card card-grow">
         <div style="font-weight:600;color:var(--blue);" data-i18n="forceProxyTitle">强制代理 (force_proxy)</div>
         <div id="proxyRules" class="chip-wrap list"></div>
+        <div id="v2ExtProxyWrap" style="display:none;border-top:1px solid var(--border);padding-top:8px;">
+          <div class="meta" style="margin-bottom:6px;" data-i18n="v2ExtProxyTitle">来自 v2rayN 激活路由（只读 · 已自动并入 PAC）：</div>
+          <div id="v2ExtProxyChips" class="chip-wrap"></div>
+        </div>
       </div>
       <div class="card card-grow">
         <div style="font-weight:600;color:var(--green);" data-i18n="forceDirectTitle">强制直连 (force_direct)</div>
         <div id="directRules" class="chip-wrap list"></div>
+        <div id="v2ExtDirectWrap" style="display:none;border-top:1px solid var(--border);padding-top:8px;">
+          <div class="meta" style="margin-bottom:6px;" data-i18n="v2ExtDirectTitle">来自 v2rayN 激活路由（只读 · 已自动并入 PAC）：</div>
+          <div id="v2ExtDirectChips" class="chip-wrap"></div>
+        </div>
       </div>
     </div>
   </section>
@@ -599,6 +731,8 @@
         <li data-i18n-html="guide3"></li>
         <li data-i18n-html="guide4"></li>
         <li data-i18n-html="guide5"></li>
+        <li data-i18n-html="guide6"></li>
+        <li data-i18n-html="guide7"></li>
       </ul>
     </div>
   </section>
@@ -667,6 +801,27 @@ const I18N = {
     guide3: "<strong>浏览器扩展</strong>：ZeroOmega 等代理扩展建议禁用或切为「系统代理」；配置好物理网卡 UDP 防火墙后，也可停用 WebRTC 限制扩展。",
     guide4: "<strong>TUN 实时域名调试</strong>：需在 v2rayN 中将 Core 日志等级设为 <code>info</code>，并在 TUN 设置中开启「流量探测 (Sniffing)」，即可自动从 <code>Verror_*.txt</code> 读取嗅探域名。",
     guide5: "<strong>安全退出</strong>：关闭工具时请通过托盘右键或左下角「安全退出」，会自动清理系统 PAC 并恢复因 TUN 临时暂停的 UDP 防火墙规则。",
+    guide6: "<strong>真延迟探测参考</strong>：托盘 204 真延迟仅代表当前节点链路连通性；若出现“204 正常但某网站打不开”，请优先切换查看 <code>Vaccess_</code> / <code>Verror_</code> 日志排查域名分流与出站报错。",
+    guide7: "<strong>Xray 实时网速统计</strong>：请在 v2rayN <code>设置 → 参数设置 → v2rayN设置</code> 中开启「流量统计」（确保生成的 <code>binConfigs/config.json</code> 含 <code>metrics.listen</code> 与 <code>stats</code> / <code>policy.system</code>），v2helper 会自动探测并采样。",
+    speedLabel: "代理实时网速",
+    speedStatsDisabled: "未开启 Xray 流量统计",
+    speedDisconnected: "Xray 统计连接断开",
+    speedNoStatsField: "统计字段缺失",
+    openLogDir: "打开 guiLogs 目录",
+    pauseScroll: "暂停滚动",
+    resumeScroll: "恢复滚动",
+    copyFiltered: "复制筛选",
+    copiedOk: "已复制",
+    exportFiltered: "导出片段",
+    autoFollowLog: "自动跟踪主日志",
+    todayTag: "今日",
+    protoAll: "协议: 全部",
+    levelAll: "级别/出站: 全部",
+    levelError: "仅错误 (error)",
+    levelWarn: "仅警告 (warn)",
+    levelRaw: "原始未解析 (RAW)",
+    dedupMode: "去重域名",
+    logUpdatedPrefix: "更新: ",
     manualPlaceholder: "粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名...",
     btnForceProxy: "+ 强制代理",
     btnForceDirect: "+ 强制直连",
@@ -674,7 +829,7 @@ const I18N = {
     noRecentRules: "暂无新添加",
     undoRule: "撤销",
     streamTitle: "实时 Xray 域名流",
-    filterPlaceholder: "过滤域名...",
+    filterPlaceholder: "过滤域名/关键词/原文...",
     rootDomain: "一键加根域名",
     domainOnly: "仅看域名",
     clear: "清屏",
@@ -687,6 +842,14 @@ const I18N = {
     rulesPriority: "PAC 匹配优先级：<strong>局域网直连</strong> &gt; <strong>强制代理</strong> &gt; <strong>强制直连</strong> &gt; <strong>geosite 大陆白名单（布隆过滤器，0.01% 误判）</strong> &gt; <strong>默认走代理</strong>。",
     forceProxyTitle: "强制代理 (force_proxy)",
     forceDirectTitle: "强制直连 (force_direct)",
+    syncToV2Btn: "同步到 v2rayN 路由",
+    syncingToV2: "同步并重载 v2rayN 中...",
+    v2InSync: "已同步至 v2rayN",
+    v2Unsynced: "有未同步更改",
+    v2ExtProxyTitle: "来自 v2rayN 激活路由（只读 · 已自动并入 PAC）：",
+    v2ExtDirectTitle: "来自 v2rayN 激活路由（只读 · 已自动并入 PAC）：",
+    syncDoneMsg: "已同步至 v2rayN 路由并触发重载：",
+    syncFailMsg: "同步失败：",
     empty: "暂无规则",
     btnDirect: "直连",
     btnProxy: "代理",
@@ -789,6 +952,27 @@ const I18N = {
     guide3: "<strong>Browser Extensions</strong>: Disable or switch proxy extensions like ZeroOmega to System Proxy. Once physical UDP firewall rules are active, WebRTC limiter extensions can also be turned off.",
     guide4: "<strong>TUN Live Domain Debugging</strong>: Set Core log level to <code>info</code> and enable Traffic Sniffing in v2rayN TUN settings to read sniffed domains from <code>Verror_*.txt</code>.",
     guide5: "<strong>Safe Exit</strong>: Always exit via the tray menu or \"Safe Exit\" button so Windows <code>AutoConfigURL</code> is cleared and any TUN-paused UDP firewall rules are restored automatically.",
+    guide6: "<strong>True-Delay Reference</strong>: Tray 204 true-delay only indicates proxy link reachability. If a specific site fails to open while 204 is OK, check domain routing and outbound errors in <code>Vaccess_</code> / <code>Verror_</code> logs first.",
+    guide7: "<strong>Xray Real-Time Speed</strong>: Enable Traffic Statistics in v2rayN (<code>Settings → Option Settings → v2rayN Settings</code>) so <code>binConfigs/config.json</code> exposes <code>metrics.listen</code>, <code>stats</code>, and <code>policy.system</code>. v2helper auto-discovers and polls it.",
+    speedLabel: "Proxy Speed",
+    speedStatsDisabled: "Xray stats disabled",
+    speedDisconnected: "Xray stats disconnected",
+    speedNoStatsField: "Stats field missing",
+    openLogDir: "Open guiLogs",
+    pauseScroll: "Pause Scroll",
+    resumeScroll: "Resume Scroll",
+    copyFiltered: "Copy Filtered",
+    copiedOk: "Copied",
+    exportFiltered: "Export",
+    autoFollowLog: "Auto-follow main log",
+    todayTag: "Today",
+    protoAll: "Proto: All",
+    levelAll: "Level/Out: All",
+    levelError: "Errors only",
+    levelWarn: "Warnings only",
+    levelRaw: "Raw unparsed",
+    dedupMode: "Dedup hosts",
+    logUpdatedPrefix: "Updated: ",
     manualPlaceholder: "Paste any URL or domain (e.g. https://sub.example.com/path)...",
     btnForceProxy: "+ Force Proxy",
     btnForceDirect: "+ Force Direct",
@@ -796,7 +980,7 @@ const I18N = {
     noRecentRules: "None yet",
     undoRule: "Undo",
     streamTitle: "Live Xray Domain Stream",
-    filterPlaceholder: "Filter domains...",
+    filterPlaceholder: "Filter domain/keyword/raw...",
     rootDomain: "Root domain",
     domainOnly: "Domains only",
     clear: "Clear",
@@ -809,6 +993,14 @@ const I18N = {
     rulesPriority: "PAC priority: <strong>LAN Direct</strong> &gt; <strong>Force Proxy</strong> &gt; <strong>Force Direct</strong> &gt; <strong>geosite CN list (Bloom filter, 0.01% FP)</strong> &gt; <strong>Default Proxy</strong>.",
     forceProxyTitle: "Force Proxy (force_proxy)",
     forceDirectTitle: "Force Direct (force_direct)",
+    syncToV2Btn: "Sync to v2rayN Routing",
+    syncingToV2: "Syncing & reloading v2rayN...",
+    v2InSync: "Synced with v2rayN",
+    v2Unsynced: "Unsynced changes",
+    v2ExtProxyTitle: "From active v2rayN routing (read-only · auto-merged into PAC):",
+    v2ExtDirectTitle: "From active v2rayN routing (read-only · auto-merged into PAC):",
+    syncDoneMsg: "Synced to v2rayN routing and reloaded:",
+    syncFailMsg: "Sync failed:",
     empty: "No rules yet",
     btnDirect: "Direct",
     btnProxy: "Proxy",
@@ -870,6 +1062,11 @@ let procList = [];
 let knownNics = new Set();
 let selectedNics = new Set();
 let hostMap = new Map();
+let logEntries = [];
+let pausedLogs = [];
+let isScrollPaused = false;
+let logFilesState = { auto_follow: true, selected: "", current: "", updated_at_ms: 0, files: [] };
+let lastStatsData = null;
 let isSavingCfg = false;
 let isAddingFw = false;
 let isUpdatingAutoToggle = false;
@@ -983,6 +1180,9 @@ function applyI18n() {
 
   renderConfig();
   renderStatus();
+  renderStatsBar();
+  renderLogFilesSelect();
+  updatePauseScrollButton();
   renderRules();
   renderRecentRules();
   renderLogs();
@@ -1288,6 +1488,31 @@ function renderStatus() {
   const rawLogFile = statusData.log_file;
   const displayLog = (!rawLogFile || rawLogFile === "(未检测到日志)") ? t("noLog") : rawLogFile;
   document.getElementById("logFile").textContent = `${t("logLabel")}: ${displayLog}`;
+  const fileMetaEl = document.getElementById("logFileMeta");
+  if (fileMetaEl) {
+    const updMs = statusData.log_file_updated_ms || logFilesState.updated_at_ms || 0;
+    const updTxt = updMs ? new Date(updMs).toLocaleTimeString() : "-";
+    fileMetaEl.textContent = `${displayLog} · ${t("logUpdatedPrefix")}${updTxt}`;
+  }
+
+  const alertPill = document.getElementById("topAlertPill");
+  if (alertPill) {
+    const latest = statusData.latest_alert;
+    if (latest && latest.summary) {
+      const cnt = latest.count > 1 ? ` (x${latest.count})` : "";
+      alertPill.textContent = `⚠ ${latest.summary}${cnt}`;
+      alertPill.title = latest.detail || latest.summary;
+      alertPill.classList.add("show");
+    } else {
+      alertPill.classList.remove("show");
+    }
+  }
+
+  if (statusData.xray_stats) {
+    lastStatsData = statusData.xray_stats;
+    renderStatsBar();
+  }
+
   document.getElementById("togglePauseBtn").textContent =
     statusData.manual_paused ? t("resumeAuto") : t("pausePac");
 
@@ -1338,10 +1563,69 @@ function renderRules() {
   renderRuleChips("proxyRules", "force_proxy", fp);
   renderRuleChips("directRules", "force_direct", fd);
 
+  const badge = document.getElementById("v2SyncBadge");
+  if (badge) {
+    const rtName = rulesData.v2rayn_routing_name ? ` (${rulesData.v2rayn_routing_name})` : "";
+    if (rulesData.v2rayn_in_sync) {
+      badge.textContent = `${t("v2InSync")}${rtName}`;
+      badge.className = "tag tag-direct";
+    } else {
+      badge.textContent = `${t("v2Unsynced")}${rtName}`;
+      badge.className = "tag tag-warn";
+    }
+  }
+
+  const extP = rulesData.v2rayn_external_proxy || [];
+  const extPWrap = document.getElementById("v2ExtProxyWrap");
+  const extPChips = document.getElementById("v2ExtProxyChips");
+  if (extPWrap && extPChips) {
+    extPWrap.style.display = extP.length ? "block" : "none";
+    extPChips.innerHTML = extP.map(d =>
+      `<span class="chip" style="opacity:.8;border-color:rgba(56,189,248,.35);">${escHtml(d)}</span>`
+    ).join("");
+  }
+
+  const extD = rulesData.v2rayn_external_direct || [];
+  const extDWrap = document.getElementById("v2ExtDirectWrap");
+  const extDChips = document.getElementById("v2ExtDirectChips");
+  if (extDWrap && extDChips) {
+    extDWrap.style.display = extD.length ? "block" : "none";
+    extDChips.innerHTML = extD.map(d =>
+      `<span class="chip" style="opacity:.8;border-color:rgba(34,197,94,.35);">${escHtml(d)}</span>`
+    ).join("");
+  }
+
   const fpSet = new Set(fp);
   const fdSet = new Set(fd);
   recentRules = recentRules.filter(x => (x.list === "force_proxy" && fpSet.has(x.domain)) || (x.list === "force_direct" && fdSet.has(x.domain)));
   renderRecentRules();
+}
+
+async function syncRulesToV2RayN() {
+  const btn = document.getElementById("syncV2RulesBtn");
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = t("syncingToV2");
+  try {
+    const r = await fetch("/api/rules/sync-v2rayn", { method: "POST" });
+    const d = await r.json();
+    if (d.rules) {
+      rulesData = d.rules;
+      renderRules();
+    } else {
+      await fetchRules();
+    }
+    if (!d.ok) {
+      alert(`${t("syncFailMsg")} ${d.message || ""}`);
+    } else {
+      await fetchStatus();
+    }
+  } catch (e) {
+    alert(t("syncFailMsg"));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = t("syncToV2Btn");
+  }
 }
 
 async function fetchRules() {
@@ -1427,32 +1711,283 @@ async function shutdownApp() {
   document.body.innerHTML = `<div style='padding:32px;font-size:16px;'>${escHtml(t("shutdownMsg"))}</div>`;
 }
 
+function formatSpeed(bps, stale) {
+  if (stale || bps === null || bps === undefined || isNaN(bps)) return "--";
+  const v = Math.max(0, Number(bps));
+  if (v < 1024) return `${v.toFixed(0)} B/s`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB/s`;
+  if (v < 1024 * 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(2)} MB/s`;
+  return `${(v / (1024 * 1024 * 1024)).toFixed(2)} GB/s`;
+}
+
+function renderStatsBar() {
+  const upEl = document.getElementById("speedUpVal");
+  const downEl = document.getElementById("speedDownVal");
+  const badgeEl = document.getElementById("speedModeBadge");
+  const noteEl = document.getElementById("speedNote");
+  if (!upEl || !downEl || !badgeEl || !noteEl) return;
+
+  const s = lastStatsData;
+  if (!s) {
+    upEl.textContent = "--";
+    downEl.textContent = "--";
+    badgeEl.textContent = "STALE";
+    badgeEl.className = "speed-mode STALE";
+    noteEl.textContent = "";
+    return;
+  }
+
+  const stale = !!s.stale;
+  upEl.textContent = formatSpeed(s.proxy_up_bps, stale);
+  downEl.textContent = formatSpeed(s.proxy_down_bps, stale);
+  const mode = s.mode || (stale ? "STALE" : "XRAY");
+  badgeEl.textContent = mode;
+  badgeEl.className = `speed-mode ${mode}`;
+
+  if (s.note === "stats_disabled") noteEl.textContent = t("speedStatsDisabled");
+  else if (s.note === "disconnected") noteEl.textContent = t("speedDisconnected");
+  else if (s.note === "no_stats_field") noteEl.textContent = t("speedNoStatsField");
+  else noteEl.textContent = "";
+}
+
+async function fetchStats() {
+  try {
+    const r = await fetch("/api/stats");
+    lastStatsData = await r.json();
+    renderStatsBar();
+  } catch (e) {
+    lastStatsData = { stale: true, mode: "STALE", note: "disconnected" };
+    renderStatsBar();
+  }
+}
+
+function formatBytesShort(bytes) {
+  const b = Number(bytes || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function renderLogFilesSelect() {
+  const sel = document.getElementById("logFileSelect");
+  if (!sel) return;
+  const files = logFilesState.files || [];
+  const currentVal = logFilesState.auto_follow ? "auto" : (logFilesState.selected || "auto");
+  const opts = [`<option value="auto">${escHtml(t("autoFollowLog"))}${logFilesState.current ? ` (${escHtml(logFilesState.current)})` : ""}</option>`];
+  for (const f of files) {
+    const badge = f.is_today ? `[${t("todayTag")}] ` : "";
+    opts.push(`<option value="${escHtml(f.name)}">${escHtml(badge + f.name)} (${escHtml(formatBytesShort(f.size))})</option>`);
+  }
+  sel.innerHTML = opts.join("");
+  if (Array.from(sel.options).some(o => o.value === currentVal)) {
+    sel.value = currentVal;
+  }
+}
+
+async function fetchLogFiles() {
+  try {
+    const r = await fetch("/api/logs/files");
+    logFilesState = await r.json();
+    renderLogFilesSelect();
+    renderStatus();
+  } catch (e) {}
+}
+
+async function onChangeLogFile() {
+  const sel = document.getElementById("logFileSelect");
+  if (!sel) return;
+  const file = sel.value || "auto";
+  if (file !== "auto" && !file.startsWith("Vaccess_")) {
+    const domCb = document.getElementById("domainOnly");
+    const dedupCb = document.getElementById("dedupMode");
+    if (domCb) domCb.checked = false;
+    if (dedupCb) dedupCb.checked = false;
+  }
+  await selectLogFileApi(file);
+}
+
+async function selectLogFileApi(file) {
+  try {
+    const r = await fetch("/api/logs/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file })
+    });
+    const d = await r.json();
+    if (d.files) {
+      logFilesState = d.files;
+      renderLogFilesSelect();
+    }
+    logEntries = [];
+    pausedLogs = [];
+    hostMap.clear();
+    renderLogs();
+    fetchStatus();
+  } catch (e) {}
+}
+
+async function openLogDir() {
+  try {
+    await fetch("/api/logs/open-dir", { method: "POST" });
+  } catch (e) {}
+}
+
+async function jumpToErrorLogs() {
+  switchTab("logs");
+  const lvl = document.getElementById("levelFilter");
+  const domCb = document.getElementById("domainOnly");
+  const dedupCb = document.getElementById("dedupMode");
+  if (lvl) lvl.value = "error";
+  if (domCb) domCb.checked = false;
+  if (dedupCb) dedupCb.checked = false;
+  await selectLogFileApi("verror");
+}
+
+function updatePauseScrollButton() {
+  const btn = document.getElementById("pauseScrollBtn");
+  if (!btn) return;
+  if (isScrollPaused) {
+    btn.textContent = `${t("resumeScroll")}${pausedLogs.length ? ` (+${pausedLogs.length})` : ""}`;
+    btn.classList.add("btn-warn");
+  } else {
+    btn.textContent = t("pauseScroll");
+    btn.classList.remove("btn-warn");
+  }
+}
+
+function togglePauseScroll() {
+  isScrollPaused = !isScrollPaused;
+  if (!isScrollPaused && pausedLogs.length) {
+    for (const item of pausedLogs) {
+      logEntries.push(item);
+      if (item.host) {
+        hostMap.delete(item.host);
+        hostMap.set(item.host, item);
+      }
+    }
+    pausedLogs = [];
+    if (logEntries.length > 800) logEntries = logEntries.slice(-800);
+    renderLogs();
+  }
+  updatePauseScrollButton();
+}
+
+function getFilteredLogRows() {
+  const kw = document.getElementById("filterInput").value.trim().toLowerCase();
+  const protoSel = (document.getElementById("protoFilter")?.value || "ALL").toUpperCase();
+  const levelSel = (document.getElementById("levelFilter")?.value || "ALL").toLowerCase();
+  const domainOnly = document.getElementById("domainOnly").checked;
+  const dedupMode = document.getElementById("dedupMode")?.checked ?? true;
+  const isIP = (h) => !h || /^\d+(\.\d+){3}$/.test(h) || h.includes(":");
+
+  let list = [...logEntries].reverse();
+  if (dedupMode) {
+    const seenHosts = new Set();
+    list = list.filter(x => {
+      if (!x.parsed || !x.host) return true;
+      const key = x.host.toLowerCase();
+      if (seenHosts.has(key)) return false;
+      seenHosts.add(key);
+      return true;
+    });
+  }
+
+  return list.filter(x => {
+    const isParsed = x.parsed !== false && !!x.host;
+    if (domainOnly && (!isParsed || isIP(x.host))) return false;
+    if (protoSel !== "ALL" && String(x.proto || "").toUpperCase() !== protoSel) return false;
+    if (levelSel !== "all") {
+      const lvl = String(x.level || "info").toLowerCase();
+      const out = String(x.outbound || "").toLowerCase();
+      if (levelSel === "raw") {
+        if (isParsed) return false;
+      } else if (levelSel === "error" || levelSel === "warn") {
+        if (lvl !== levelSel) return false;
+      } else {
+        if (!out.includes(levelSel)) return false;
+      }
+    }
+    if (kw) {
+      const hay = `${x.host || ""} ${x.raw || ""} ${x.outbound || ""} ${x.inbound || ""}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+}
+
+function formatLogRowText(x) {
+  if (x.raw) return x.raw;
+  return `${x.time || ""} [${x.proto || ""}] ${x.host || ""}:${x.port || ""} -> ${x.outbound || ""}`;
+}
+
+async function copyFilteredLogs() {
+  const rows = getFilteredLogRows().slice(0, 300);
+  const text = rows.map(formatLogRowText).join("\n");
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    const msgEl = document.getElementById("quickRuleMsg");
+    if (msgEl) {
+      msgEl.style.color = "var(--green)";
+      msgEl.textContent = `${t("copiedOk")} (${rows.length})`;
+      setTimeout(() => { msgEl.textContent = ""; }, 2000);
+    }
+  } catch (e) {}
+}
+
+function exportFilteredLogs() {
+  const rows = getFilteredLogRows();
+  const text = rows.map(formatLogRowText).join("\n");
+  if (!text) return;
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `v2helper-logs-${new Date().toISOString().replace(/[:.]/g, "-")}.txt`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 function clearLogs() {
   hostMap.clear();
+  logEntries = [];
+  pausedLogs = [];
+  updatePauseScrollButton();
   renderLogs();
 }
 
 function renderLogs() {
-  const kw = document.getElementById("filterInput").value.trim().toLowerCase();
-  const domainOnly = document.getElementById("domainOnly").checked;
-  const isIP = (h) => /^\d+(\.\d+){3}$/.test(h) || h.includes(":");
   const el = document.getElementById("logList");
-  const rows = Array.from(hostMap.values())
-    .reverse()
-    .filter(x => (!domainOnly || !isIP(x.host)) && (!kw || x.host.toLowerCase().includes(kw)));
+  const rows = getFilteredLogRows();
 
   document.getElementById("logCountPill").textContent = String(rows.length);
 
-  el.innerHTML = rows.slice(0, 150).map(item => {
+  el.innerHTML = rows.slice(0, 200).map(item => {
+    const lvl = String(item.level || "info").toLowerCase();
+    const rowCls = lvl === "error" ? "row row-error" : (lvl === "warn" ? "row row-warn" : "row");
+    const isParsed = item.parsed !== false && !!item.host;
+
+    if (!isParsed) {
+      return `
+        <div class="${rowCls} row-raw">
+          <span class="meta">${escHtml(item.time || "")}</span>
+          <span class="tag ${lvl === "error" ? "tag-block" : lvl === "warn" ? "tag-warn" : ""}">RAW</span>
+          <span class="raw-text">${escHtml(item.raw || "")}</span>
+        </div>
+      `;
+    }
+
     const out = (item.outbound || "").toLowerCase();
     const outCls = out.includes("direct") ? "tag-direct" : out.includes("block") ? "tag-block" : "tag-proxy";
     const target = toTargetDomain(item.host);
     return `
-      <div class="row">
+      <div class="${rowCls}">
         <span class="meta">${escHtml(item.time)}</span>
         <span class="tag">${escHtml(item.proto)}</span>
         <span class="tag ${outCls}">${escHtml(item.outbound || "?")}</span>
-        <span class="host" title="${escHtml(item.host + ":" + item.port)}">${escHtml(item.host)}</span>
+        <span class="host" title="${escHtml(item.raw || (item.host + ":" + item.port))}">${escHtml(item.host)}</span>
         <button class="btn-direct" data-action="rule" data-list="force_direct" data-domain="${escHtml(target)}">${escHtml(t("btnDirect"))}</button>
         <button class="btn-proxy" data-action="rule" data-list="force_proxy" data-domain="${escHtml(target)}">${escHtml(t("btnProxy"))}</button>
       </div>
@@ -1795,13 +2330,31 @@ document.getElementById("fwList").addEventListener("click", (e) => {
 
 function connectSSE() {
   const es = new EventSource("/api/logs/stream");
+  es.addEventListener("reset", () => {
+    logEntries = [];
+    pausedLogs = [];
+    hostMap.clear();
+    updatePauseScrollButton();
+    renderLogs();
+    fetchLogFiles();
+  });
   es.onmessage = (e) => {
     const item = JSON.parse(e.data);
-    hostMap.delete(item.host);
-    hostMap.set(item.host, item);
-    if (hostMap.size > 300) {
-      const firstKey = hostMap.keys().next().value;
-      hostMap.delete(firstKey);
+    if (isScrollPaused) {
+      pausedLogs.push(item);
+      if (pausedLogs.length > 800) pausedLogs = pausedLogs.slice(-800);
+      updatePauseScrollButton();
+      return;
+    }
+    logEntries.push(item);
+    if (logEntries.length > 800) logEntries.shift();
+    if (item.host) {
+      hostMap.delete(item.host);
+      hostMap.set(item.host, item);
+      if (hostMap.size > 300) {
+        const firstKey = hostMap.keys().next().value;
+        hostMap.delete(firstKey);
+      }
     }
     renderLogs();
   };
@@ -1811,13 +2364,40 @@ function connectSSE() {
   };
 }
 
+async function applyStartupQuery() {
+  const params = new URLSearchParams(window.location.search);
+  const tab = params.get("tab");
+  const level = params.get("level");
+  const file = params.get("file");
+
+  if (tab) switchTab(tab);
+  if (level) {
+    const lvlSel = document.getElementById("levelFilter");
+    if (lvlSel) lvlSel.value = level.toLowerCase();
+    if (level.toLowerCase() === "error" || level.toLowerCase() === "warn" || level.toLowerCase() === "raw") {
+      const domCb = document.getElementById("domainOnly");
+      const dedupCb = document.getElementById("dedupMode");
+      if (domCb) domCb.checked = false;
+      if (dedupCb) dedupCb.checked = false;
+    }
+  }
+  if (file) {
+    await selectLogFileApi(file);
+  }
+}
+
 applyI18n();
 fetchConfig();
 fetchStatus();
+fetchStats();
+fetchLogFiles();
 fetchRules();
 loadProcesses();
 connectSSE();
+applyStartupQuery();
 setInterval(fetchStatus, 2000);
+setInterval(fetchStats, 1000);
+setInterval(fetchLogFiles, 8000);
 </script>
 </body>
 </html>
