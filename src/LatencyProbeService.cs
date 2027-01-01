@@ -41,7 +41,9 @@ internal sealed record FullNodeProfile(
     string Password,
     string Username,
     string Extra,
-    string Finalmask);
+    string Finalmask,
+    string ProtoExtra,
+    string TransportExtra);
 
 public sealed class LatencyProbeService
 {
@@ -49,15 +51,17 @@ public sealed class LatencyProbeService
     private const long AutoRefreshAgeMs = 120_000;
     private const int PerNodeTimeoutMs = 4500;
     private const int MaxConcurrency = 6;
-    private const string DefaultPingUrl = "https://www.google.com/generate_204";
+    private const string DefaultPingUrl = "http://www.gstatic.com/generate_204";
 
     private readonly ConcurrentDictionary<string, NodeLatencyEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
     private int _probing;
     private int _doneCount;
     private int _totalCount;
+    private volatile string _lastProbeError = "";
 
     public bool IsProbing => Volatile.Read(ref _probing) == 1;
     public (int Done, int Total) Progress => (Volatile.Read(ref _doneCount), Volatile.Read(ref _totalCount));
+    public string LastProbeError => _lastProbeError;
     public event Action? LatencyUpdated;
 
     public NodeLatencyEntry? GetEntry(string indexId)
@@ -79,12 +83,18 @@ public sealed class LatencyProbeService
                 : $" [{entry.LatencyMs.Value}ms]";
         }
 
-        if (string.Equals(entry.Status, "timeout", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(entry.Status, "error", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(entry.Status, "timeout", StringComparison.OrdinalIgnoreCase))
         {
             return stale
                 ? $" [{L10n.T("超时·旧", "Timeout·stale")}]"
                 : $" [{L10n.T("超时", "Timeout")}]";
+        }
+
+        if (string.Equals(entry.Status, "error", StringComparison.OrdinalIgnoreCase))
+        {
+            return stale
+                ? $" [{L10n.T("失败·旧", "Err·stale")}]"
+                : $" [{L10n.T("失败", "Err")}]";
         }
 
         return "";
@@ -210,14 +220,25 @@ public sealed class LatencyProbeService
                         tempXray = Process.Start(psi);
                         if (tempXray != null)
                         {
-                            tempXray.OutputDataReceived += (_, _) => { };
-                            tempXray.ErrorDataReceived += (_, _) => { };
+                            var stderrLines = new List<string>();
+                            var errLock = new object();
+                            void CaptureLine(string? data)
+                            {
+                                if (string.IsNullOrWhiteSpace(data)) return;
+                                lock (errLock)
+                                {
+                                    if (stderrLines.Count < 20) stderrLines.Add(data.Trim());
+                                }
+                            }
+                            tempXray.OutputDataReceived += (_, e) => CaptureLine(e.Data);
+                            tempXray.ErrorDataReceived += (_, e) => CaptureLine(e.Data);
                             tempXray.BeginOutputReadLine();
                             tempXray.BeginErrorReadLine();
 
-                            bool ready = await WaitPortReadyAsync(mappings[0].Port, tempXray, 1500, ct);
+                            bool ready = await WaitPortReadyAsync(mappings[0].Port, tempXray, 2500, ct);
                             if (ready)
                             {
+                                _lastProbeError = "";
                                 foreach (var m in mappings)
                                 {
                                     tasks.Add(RunSingleProbeAsync(m.Profile.IndexId, "127.0.0.1", m.Port, pingUrl, gate, ct));
@@ -225,6 +246,12 @@ public sealed class LatencyProbeService
                             }
                             else
                             {
+                                string detail;
+                                lock (errLock) detail = string.Join(" | ", stderrLines);
+                                _lastProbeError = string.IsNullOrEmpty(detail)
+                                    ? $"temp xray port {mappings[0].Port} not ready (exited={tempXray.HasExited})"
+                                    : detail;
+                                Trace.WriteLine($"[LatencyProbe] {_lastProbeError}");
                                 foreach (var m in mappings)
                                 {
                                     RecordResult(m.Profile.IndexId, null, "error");
@@ -287,6 +314,7 @@ public sealed class LatencyProbeService
             done = Volatile.Read(ref _doneCount),
             total = Volatile.Read(ref _totalCount),
             stale_threshold_ms = StaleThresholdMs,
+            last_error = _lastProbeError,
             items
         };
     }
@@ -325,18 +353,37 @@ public sealed class LatencyProbeService
             {
                 Timeout = TimeSpan.FromMilliseconds(PerNodeTimeoutMs)
             };
-            using var req = new HttpRequestMessage(HttpMethod.Get, pingUrl);
-            req.Headers.TryAddWithoutValidation("User-Agent", "v2helper/1.0");
+            using var req1 = new HttpRequestMessage(HttpMethod.Get, pingUrl);
+            req1.Headers.TryAddWithoutValidation("User-Agent", "v2helper/1.0");
 
+            // 计时器仅测量 HTTP 请求本身，不包含临时 xray 进程启动与端口等待；
+            // 若首包建立隧道成功，再在同一 keep-alive 连接上补测一次稳态 HTTP 204 往返耗时（对齐 v2rayN 真延迟口径）。
             var sw = Stopwatch.StartNew();
-            using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var resp1 = await http.SendAsync(req1, HttpCompletionOption.ResponseHeadersRead, ct);
             sw.Stop();
 
-            int code = (int)resp.StatusCode;
-            if (code >= 200 && code < 400)
-                RecordResult(indexId, Math.Max(1, (int)sw.ElapsedMilliseconds), "ok");
-            else
+            int code1 = (int)resp1.StatusCode;
+            if (code1 < 200 || code1 >= 400)
+            {
                 RecordResult(indexId, null, "error");
+                return;
+            }
+
+            int measuredMs = Math.Max(1, (int)sw.ElapsedMilliseconds);
+            try
+            {
+                using var req2 = new HttpRequestMessage(HttpMethod.Get, pingUrl);
+                req2.Headers.TryAddWithoutValidation("User-Agent", "v2helper/1.0");
+                var sw2 = Stopwatch.StartNew();
+                using var resp2 = await http.SendAsync(req2, HttpCompletionOption.ResponseHeadersRead, ct);
+                sw2.Stop();
+                int code2 = (int)resp2.StatusCode;
+                if (code2 >= 200 && code2 < 400)
+                    measuredMs = Math.Max(1, (int)sw2.ElapsedMilliseconds);
+            }
+            catch { }
+
+            RecordResult(indexId, measuredMs, "ok");
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -382,6 +429,7 @@ public sealed class LatencyProbeService
 
     private static string ReadPingUrl(string v2raynDir)
     {
+        // 优先使用纯 HTTP 204 接口，避免冷连接多轮 TLS 握手导致延迟虚高（对齐 v2rayN 真延迟口径）
         string cfgPath = Path.Combine(v2raynDir, "guiConfigs", "guiNConfig.json");
         if (!File.Exists(cfgPath)) return DefaultPingUrl;
         try
@@ -390,8 +438,7 @@ public sealed class LatencyProbeService
             var speed = (root?["SpeedTestItem"] ?? root?["speedTestItem"]) as JsonObject;
             string? url = (speed?["SpeedPingTestUrl"] ?? speed?["speedPingTestUrl"])?.GetValue<string>()?.Trim();
             if (!string.IsNullOrWhiteSpace(url) &&
-                (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                 url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
             {
                 return url;
             }
@@ -460,7 +507,7 @@ public sealed class LatencyProbeService
                 $"{Sel("headerType")}, {Sel("requestHost")}, {Sel("path")}, {Sel("streamSecurity")}, " +
                 $"{Sel("allowInsecure")}, {Sel("flow")}, {Sel("sni")}, {Sel("alpn")}, {Sel("fingerprint")}, " +
                 $"{Sel("publicKey")}, {Sel("shortId")}, {Sel("spiderX")}, {Sel("Password")}, {Sel("Username")}, " +
-                $"{Sel("Extra")}, {Sel("Finalmask")} FROM ProfileItem";
+                $"{Sel("Extra")}, {Sel("Finalmask")}, {Sel("ProtoExtra")}, {Sel("TransportExtra")} FROM ProfileItem";
 
             static string Str(SqliteDataReader r, int i) =>
                 r.IsDBNull(i) ? "" : (r.GetValue(i)?.ToString()?.Trim() ?? "");
@@ -502,7 +549,9 @@ public sealed class LatencyProbeService
                     Password: Str(r, 21),
                     Username: Str(r, 22),
                     Extra: Str(r, 23),
-                    Finalmask: Str(r, 24)));
+                    Finalmask: Str(r, 24),
+                    ProtoExtra: Str(r, 25),
+                    TransportExtra: Str(r, 26)));
             }
 
             return (currentId, profiles);
@@ -597,15 +646,40 @@ public sealed class LatencyProbeService
         };
     }
 
+    private static JsonObject? ParseJsonObjectSafe(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        try { return JsonNode.Parse(raw) as JsonObject; }
+        catch { return null; }
+    }
+
+    private static string GetJsonStr(JsonObject? obj, string key)
+    {
+        if (obj == null || !obj.TryGetPropertyValue(key, out var node) || node == null) return "";
+        try { return node.GetValue<string>()?.Trim() ?? ""; }
+        catch { return node.ToString().Trim(); }
+    }
+
+    private static int GetJsonInt(JsonObject? obj, string key)
+    {
+        if (obj == null || !obj.TryGetPropertyValue(key, out var node) || node == null) return 0;
+        try { return node.GetValue<int>(); }
+        catch { return int.TryParse(node.ToString(), out var v) ? v : 0; }
+    }
+
     private static JsonObject BuildVlessOutbound(FullNodeProfile p, string id, bool allowInsecure)
     {
+        var proto = ParseJsonObjectSafe(p.ProtoExtra);
+        string encryption = !string.IsNullOrWhiteSpace(p.Security) ? p.Security : GetJsonStr(proto, "VlessEncryption");
+        string flow = !string.IsNullOrWhiteSpace(p.Flow) ? p.Flow : GetJsonStr(proto, "Flow");
+
         var user = new JsonObject
         {
             ["id"] = id,
-            ["encryption"] = string.IsNullOrWhiteSpace(p.Security) ? "none" : p.Security
+            ["encryption"] = string.IsNullOrWhiteSpace(encryption) ? "none" : encryption
         };
-        if (!string.IsNullOrWhiteSpace(p.Flow))
-            user["flow"] = p.Flow;
+        if (!string.IsNullOrWhiteSpace(flow))
+            user["flow"] = flow;
 
         return new JsonObject
         {
@@ -626,6 +700,10 @@ public sealed class LatencyProbeService
 
     private static JsonObject BuildHysteria2Outbound(FullNodeProfile p, string auth, bool allowInsecure)
     {
+        var proto = ParseJsonObjectSafe(p.ProtoExtra);
+        int upMbps = GetJsonInt(proto, "UpMbps");
+        int downMbps = GetJsonInt(proto, "DownMbps");
+
         var tls = new JsonObject
         {
             ["serverName"] = string.IsNullOrWhiteSpace(p.Sni) ? p.Address : p.Sni
@@ -655,6 +733,17 @@ public sealed class LatencyProbeService
                 if (fm != null) stream["finalmask"] = fm;
             }
             catch { }
+        }
+        else if (upMbps > 0 || downMbps > 0)
+        {
+            var quicParams = new JsonObject { ["congestion"] = "brutal" };
+            if (upMbps > 0) quicParams["brutalUp"] = $"{upMbps}mbps";
+            if (downMbps > 0) quicParams["brutalDown"] = $"{downMbps}mbps";
+            stream["finalmask"] = new JsonObject
+            {
+                ["udp"] = new JsonArray(),
+                ["quicParams"] = quicParams
+            };
         }
 
         return new JsonObject
@@ -780,6 +869,13 @@ public sealed class LatencyProbeService
 
     private static JsonObject BuildStreamSettings(FullNodeProfile p, bool allowInsecure)
     {
+        var tr = ParseJsonObjectSafe(p.TransportExtra);
+        string reqHost = !string.IsNullOrWhiteSpace(p.RequestHost) ? p.RequestHost : GetJsonStr(tr, "Host");
+        string path = !string.IsNullOrWhiteSpace(p.Path) ? p.Path : GetJsonStr(tr, "Path");
+        string xhttpMode = !string.IsNullOrWhiteSpace(p.HeaderType) ? p.HeaderType : GetJsonStr(tr, "XhttpMode");
+        string grpcSvc = !string.IsNullOrWhiteSpace(p.Path) ? p.Path : GetJsonStr(tr, "GrpcServiceName");
+        string grpcMode = !string.IsNullOrWhiteSpace(p.HeaderType) ? p.HeaderType : GetJsonStr(tr, "GrpcMode");
+
         string net = string.IsNullOrWhiteSpace(p.Network) ? "raw" : p.Network.ToLowerInvariant();
         if (net == "tcp") net = "raw";
         if (net == "splithttp") net = "xhttp";
@@ -791,7 +887,7 @@ public sealed class LatencyProbeService
         {
             stream["security"] = "tls";
             var tls = new JsonObject();
-            string sni = !string.IsNullOrWhiteSpace(p.Sni) ? p.Sni : (!string.IsNullOrWhiteSpace(p.RequestHost) ? p.RequestHost : p.Address);
+            string sni = !string.IsNullOrWhiteSpace(p.Sni) ? p.Sni : (!string.IsNullOrWhiteSpace(reqHost) ? reqHost : p.Address);
             if (!string.IsNullOrWhiteSpace(sni)) tls["serverName"] = sni;
             if (!string.IsNullOrWhiteSpace(p.Fingerprint)) tls["fingerprint"] = p.Fingerprint;
             if (allowInsecure) tls["allowInsecure"] = true;
@@ -824,28 +920,28 @@ public sealed class LatencyProbeService
 
         if (net == "ws")
         {
-            var ws = new JsonObject { ["path"] = string.IsNullOrWhiteSpace(p.Path) ? "/" : p.Path };
-            if (!string.IsNullOrWhiteSpace(p.RequestHost))
-                ws["headers"] = new JsonObject { ["Host"] = p.RequestHost };
+            var ws = new JsonObject { ["path"] = string.IsNullOrWhiteSpace(path) ? "/" : path };
+            if (!string.IsNullOrWhiteSpace(reqHost))
+                ws["headers"] = new JsonObject { ["Host"] = reqHost };
             stream["wsSettings"] = ws;
         }
         else if (net == "grpc")
         {
             stream["grpcSettings"] = new JsonObject
             {
-                ["serviceName"] = p.Path,
-                ["multiMode"] = string.Equals(p.HeaderType, "multi", StringComparison.OrdinalIgnoreCase)
+                ["serviceName"] = grpcSvc,
+                ["multiMode"] = string.Equals(grpcMode, "multi", StringComparison.OrdinalIgnoreCase)
             };
         }
         else if (net == "xhttp")
         {
             var xhttp = new JsonObject
             {
-                ["path"] = string.IsNullOrWhiteSpace(p.Path) ? "/" : p.Path,
-                ["mode"] = string.IsNullOrWhiteSpace(p.HeaderType) ? "auto" : p.HeaderType
+                ["path"] = string.IsNullOrWhiteSpace(path) ? "/" : path,
+                ["mode"] = string.IsNullOrWhiteSpace(xhttpMode) ? "auto" : xhttpMode
             };
-            if (!string.IsNullOrWhiteSpace(p.RequestHost))
-                xhttp["host"] = p.RequestHost;
+            if (!string.IsNullOrWhiteSpace(reqHost))
+                xhttp["host"] = reqHost;
             if (!string.IsNullOrWhiteSpace(p.Extra))
             {
                 try
@@ -859,8 +955,8 @@ public sealed class LatencyProbeService
         }
         else if (net == "httpupgrade")
         {
-            var hu = new JsonObject { ["path"] = string.IsNullOrWhiteSpace(p.Path) ? "/" : p.Path };
-            if (!string.IsNullOrWhiteSpace(p.RequestHost)) hu["host"] = p.RequestHost;
+            var hu = new JsonObject { ["path"] = string.IsNullOrWhiteSpace(path) ? "/" : path };
+            if (!string.IsNullOrWhiteSpace(reqHost)) hu["host"] = reqHost;
             stream["httpupgradeSettings"] = hu;
         }
 

@@ -75,6 +75,7 @@ public sealed class XrayStatsService : IDisposable
 
     private string _cachedConfigPath = "";
     private DateTime _cachedConfigMtime = DateTime.MinValue;
+    private long _cachedConfigLen;
     private string _cachedMetricsUrl = "";
 
     private long _prevUp;
@@ -90,6 +91,7 @@ public sealed class XrayStatsService : IDisposable
     private bool _stale = true;
     private bool _connected;
     private string _metricsUrl = "";
+    private string _matchedTag = "";
     private string _note = "init";
 
     public XrayStatsService()
@@ -110,7 +112,7 @@ public sealed class XrayStatsService : IDisposable
         };
 
         InitSharedMemory();
-        PublishSnapshot(0, 0, "STALE", stale: true, connected: false, metricsUrl: "", note: "init");
+        PublishSnapshot(0, 0, "STALE", stale: true, connected: false, metricsUrl: "", matchedTag: "", note: "init");
     }
 
     private void InitSharedMemory()
@@ -167,7 +169,7 @@ public sealed class XrayStatsService : IDisposable
                 if (string.IsNullOrEmpty(metricsUrl))
                 {
                     _hasBaseline = false;
-                    PublishSnapshot(0, 0, "STALE", stale: true, connected: false, metricsUrl: "", note: "stats_disabled");
+                    PublishSnapshot(0, 0, "STALE", stale: true, connected: false, metricsUrl: "", matchedTag: "", note: "stats_disabled");
                 }
                 else
                 {
@@ -177,7 +179,7 @@ public sealed class XrayStatsService : IDisposable
                         resp.EnsureSuccessStatusCode();
                         string json = await resp.Content.ReadAsStringAsync(ct);
 
-                        if (TryExtractProxyBytes(json, out long upTotal, out long downTotal))
+                        if (TryExtractProxyBytes(json, out long upTotal, out long downTotal, out string matchedTag))
                         {
                             long nowTick = Environment.TickCount64;
                             long upBps = 0;
@@ -200,12 +202,12 @@ public sealed class XrayStatsService : IDisposable
                             _lastGoodTick = nowTick;
 
                             string mode = isTunActive() ? "TUN" : (isManualPaused() ? "IDLE" : "XRAY");
-                            PublishSnapshot(upBps, downBps, mode, stale: false, connected: true, metricsUrl, note: "ok");
+                            PublishSnapshot(upBps, downBps, mode, stale: false, connected: true, metricsUrl, matchedTag, note: "ok");
                         }
                         else
                         {
                             _hasBaseline = false;
-                            PublishSnapshot(0, 0, "STALE", stale: true, connected: true, metricsUrl, note: "no_stats_field");
+                            PublishSnapshot(0, 0, "STALE", stale: true, connected: true, metricsUrl, matchedTag: "none", note: "no_stats_field");
                         }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -218,7 +220,7 @@ public sealed class XrayStatsService : IDisposable
                         long nowTick = Environment.TickCount64;
                         if (_lastGoodTick == 0 || (nowTick - _lastGoodTick) >= StaleAfterFailMs)
                         {
-                            PublishSnapshot(0, 0, "STALE", stale: true, connected: false, metricsUrl, note: "disconnected");
+                            PublishSnapshot(0, 0, "STALE", stale: true, connected: false, metricsUrl, matchedTag: "", note: "disconnected");
                         }
                     }
                 }
@@ -231,7 +233,7 @@ public sealed class XrayStatsService : IDisposable
 
     public void MarkStaleAndFlush()
     {
-        PublishSnapshot(0, 0, "STALE", stale: true, connected: false, _metricsUrl, note: "stopped");
+        PublishSnapshot(0, 0, "STALE", stale: true, connected: false, _metricsUrl, matchedTag: "", note: "stopped");
     }
 
     public object ToDto()
@@ -247,6 +249,7 @@ public sealed class XrayStatsService : IDisposable
                 stale = _stale,
                 connected = _connected,
                 metrics_url = _metricsUrl,
+                matched_tag = _matchedTag,
                 note = _note,
                 shm_name = SharedMemoryName,
                 json_path = SnapshotJsonPath
@@ -279,9 +282,14 @@ public sealed class XrayStatsService : IDisposable
 
         try
         {
-            var mtime = File.GetLastWriteTimeUtc(cfgPath);
-            if (cfgPath.Equals(_cachedConfigPath, StringComparison.OrdinalIgnoreCase) && mtime == _cachedConfigMtime)
+            var fi = new FileInfo(cfgPath);
+            if (!string.IsNullOrEmpty(_cachedMetricsUrl) &&
+                cfgPath.Equals(_cachedConfigPath, StringComparison.OrdinalIgnoreCase) &&
+                fi.LastWriteTimeUtc == _cachedConfigMtime &&
+                fi.Length == _cachedConfigLen)
+            {
                 return _cachedMetricsUrl;
+            }
 
             string text = File.ReadAllText(cfgPath, Encoding.UTF8);
             var root = JsonNode.Parse(text) as JsonObject;
@@ -289,7 +297,8 @@ public sealed class XrayStatsService : IDisposable
             string url = !string.IsNullOrWhiteSpace(listen) ? $"http://{listen}/debug/vars" : "";
 
             _cachedConfigPath = cfgPath;
-            _cachedConfigMtime = mtime;
+            _cachedConfigMtime = fi.LastWriteTimeUtc;
+            _cachedConfigLen = fi.Length;
             _cachedMetricsUrl = url;
             return url;
         }
@@ -299,10 +308,11 @@ public sealed class XrayStatsService : IDisposable
         }
     }
 
-    private static bool TryExtractProxyBytes(string json, out long uplink, out long downlink)
+    private static bool TryExtractProxyBytes(string json, out long uplink, out long downlink, out string matchedTag)
     {
         uplink = 0;
         downlink = 0;
+        matchedTag = "none";
         using var doc = JsonDocument.Parse(json);
         if (!doc.RootElement.TryGetProperty("stats", out var statsEl) || statsEl.ValueKind != JsonValueKind.Object)
             return false;
@@ -313,9 +323,11 @@ public sealed class XrayStatsService : IDisposable
         {
             uplink = ReadInt64(proxyEl, "uplink");
             downlink = ReadInt64(proxyEl, "downlink");
+            matchedTag = "outbound:proxy";
             return true;
         }
 
+        var matched = new List<string>();
         foreach (var prop in outEl.EnumerateObject())
         {
             string tag = prop.Name;
@@ -330,9 +342,11 @@ public sealed class XrayStatsService : IDisposable
             {
                 uplink += ReadInt64(prop.Value, "uplink");
                 downlink += ReadInt64(prop.Value, "downlink");
+                matched.Add(tag);
             }
         }
-        return true;
+        matchedTag = matched.Count > 0 ? $"outbound:sum({string.Join(",", matched)})" : "none";
+        return matched.Count > 0;
     }
 
     private static long ReadInt64(JsonElement obj, string propName)
@@ -342,7 +356,7 @@ public sealed class XrayStatsService : IDisposable
         return 0;
     }
 
-    private void PublishSnapshot(long upBps, long downBps, string mode, bool stale, bool connected, string metricsUrl, string note)
+    private void PublishSnapshot(long upBps, long downBps, string mode, bool stale, bool connected, string metricsUrl, string matchedTag, string note)
     {
         long tsMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         lock (_lock)
@@ -354,6 +368,7 @@ public sealed class XrayStatsService : IDisposable
             _stale = stale;
             _connected = connected;
             _metricsUrl = metricsUrl;
+            _matchedTag = matchedTag;
             _note = note;
         }
 

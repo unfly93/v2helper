@@ -29,11 +29,40 @@ public sealed class LogAlertService
     private readonly List<LogAlertItem> _recent = [];
     private long _lastGlobalBalloonTick;
 
+    private static readonly string[] IgnoredNoisePatterns =
+    [
+        "find local process name"
+    ];
+
     public event Action<LogAlertItem>? AlertTriggered;
+    public event Action? AlertsCleared;
+
+    public static bool IsIgnoredNoise(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line)) return true;
+
+        foreach (var pattern in IgnoredNoisePatterns)
+        {
+            if (line.Contains(pattern, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        // 忽略常见的无害 NXDOMAIN / DNS 回退噪音
+        if ((line.Contains("app/dns: failed to lookup ip", StringComparison.OrdinalIgnoreCase) &&
+             line.Contains("rcode: 3", StringComparison.OrdinalIgnoreCase)) ||
+            (line.Contains("failed to resolve ip for:", StringComparison.OrdinalIgnoreCase) &&
+             line.Contains("but continue due to USEIP", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return false;
+    }
 
     public static string ClassifyLevel(string line)
     {
         if (string.IsNullOrWhiteSpace(line)) return "info";
+        if (IsIgnoredNoise(line)) return "noise";
 
         if (ContainsAny(line,
                 "[Error]", "-ERROR", "-FATAL", "[Fatal]",
@@ -67,19 +96,13 @@ public sealed class LogAlertService
     {
         if (isInitialLoad || string.IsNullOrWhiteSpace(line)) return;
 
+        // 忽略已知无害噪音（如 Xray 进程规则找不到本地进程名 / NXDOMAIN 回退）
+        if (IsIgnoredNoise(line)) return;
+
         // 忽略普通访问日志行
         if (line.Contains(" accepted ", StringComparison.OrdinalIgnoreCase) &&
             !line.Contains("[Error]", StringComparison.OrdinalIgnoreCase) &&
             !line.Contains("failed", StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        // 忽略常见的无害 NXDOMAIN / DNS 回退噪音
-        if ((line.Contains("app/dns: failed to lookup ip", StringComparison.OrdinalIgnoreCase) &&
-             line.Contains("rcode: 3", StringComparison.OrdinalIgnoreCase)) ||
-            (line.Contains("failed to resolve ip for:", StringComparison.OrdinalIgnoreCase) &&
-             line.Contains("but continue due to USEIP", StringComparison.OrdinalIgnoreCase)))
         {
             return;
         }
@@ -165,6 +188,15 @@ public sealed class LogAlertService
     public LogAlertItem? GetLatestAlert()
     {
         lock (_lock) return _recent.Count > 0 ? _recent[0] : null;
+    }
+
+    public void ClearAlerts()
+    {
+        lock (_lock)
+        {
+            _recent.Clear();
+        }
+        AlertsCleared?.Invoke();
     }
 
     public int Count

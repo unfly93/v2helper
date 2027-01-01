@@ -439,19 +439,36 @@
   }
   .alert-pill {
     display: none;
-    cursor: pointer;
-    padding: 2px 9px;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 6px 2px 9px;
     border-radius: 999px;
     font-size: 11.5px;
     background: rgba(239,68,68,.16);
     color: var(--red);
     border: 1px solid rgba(239,68,68,.35);
-    max-width: 320px;
+    max-width: 380px;
+  }
+  .alert-pill.show { display: inline-flex; }
+  .alert-pill-text {
+    cursor: pointer;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    max-width: 320px;
   }
-  .alert-pill.show { display: inline-block; }
+  .alert-pill-text:hover { text-decoration: underline; }
+  .alert-pill-close {
+    cursor: pointer;
+    border: none;
+    background: transparent;
+    color: var(--red);
+    font-size: 13px;
+    line-height: 1;
+    padding: 0 3px;
+    border-radius: 50%;
+  }
+  .alert-pill-close:hover { background: rgba(239,68,68,.24); }
 
   /* 窄屏自动切为顶部导航 */
   @media (max-width: 780px) {
@@ -522,7 +539,10 @@
     <span id="speedModeBadge" class="speed-mode STALE">STALE</span>
     <span id="speedNote" class="meta"></span>
     <div class="spacer"></div>
-    <button id="topAlertPill" class="alert-pill" onclick="jumpToErrorLogs()" title=""></button>
+    <span id="topAlertPill" class="alert-pill">
+      <span id="topAlertText" class="alert-pill-text" onclick="jumpToErrorLogs()" title=""></span>
+      <button id="topAlertCloseBtn" class="alert-pill-close" onclick="dismissTopAlert(event)" title="Dismiss">×</button>
+    </span>
   </div>
 
   <!-- 视图 1：实时域名流 -->
@@ -567,6 +587,7 @@
       <label class="meta" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
         <input id="dedupMode" type="checkbox" checked onchange="renderLogs()" /> <span data-i18n="dedupMode">去重域名</span>
       </label>
+      <button onclick="resetLogView()" data-i18n="resetLogsBtn">回到默认日志</button>
     </div>
 
     <div id="logHint" class="hint hint-green"></div>
@@ -821,6 +842,8 @@ const I18N = {
     levelWarn: "仅警告 (warn)",
     levelRaw: "原始未解析 (RAW)",
     dedupMode: "去重域名",
+    resetLogsBtn: "回到默认日志",
+    dismissAlertTitle: "关闭/已读",
     logUpdatedPrefix: "更新: ",
     manualPlaceholder: "粘贴任意网址或域名（如 https://sub.example.com/path），自动提取域名...",
     btnForceProxy: "+ 强制代理",
@@ -972,6 +995,8 @@ const I18N = {
     levelWarn: "Warnings only",
     levelRaw: "Raw unparsed",
     dedupMode: "Dedup hosts",
+    resetLogsBtn: "Default Logs",
+    dismissAlertTitle: "Dismiss alert",
     logUpdatedPrefix: "Updated: ",
     manualPlaceholder: "Paste any URL or domain (e.g. https://sub.example.com/path)...",
     btnForceProxy: "+ Force Proxy",
@@ -1496,12 +1521,15 @@ function renderStatus() {
   }
 
   const alertPill = document.getElementById("topAlertPill");
-  if (alertPill) {
+  const alertText = document.getElementById("topAlertText");
+  const alertClose = document.getElementById("topAlertCloseBtn");
+  if (alertPill && alertText) {
     const latest = statusData.latest_alert;
     if (latest && latest.summary) {
       const cnt = latest.count > 1 ? ` (x${latest.count})` : "";
-      alertPill.textContent = `⚠ ${latest.summary}${cnt}`;
-      alertPill.title = latest.detail || latest.summary;
+      alertText.textContent = `⚠ ${latest.summary}${cnt}`;
+      alertText.title = latest.detail || latest.summary;
+      if (alertClose) alertClose.title = t("dismissAlertTitle");
       alertPill.classList.add("show");
     } else {
       alertPill.classList.remove("show");
@@ -1743,6 +1771,7 @@ function renderStatsBar() {
   const mode = s.mode || (stale ? "STALE" : "XRAY");
   badgeEl.textContent = mode;
   badgeEl.className = `speed-mode ${mode}`;
+  badgeEl.title = `Endpoint: ${s.metrics_url || "-"} | Tag: ${s.matched_tag || "-"} | Status: ${s.note || "-"}`;
 
   if (s.note === "stats_disabled") noteEl.textContent = t("speedStatsDisabled");
   else if (s.note === "disconnected") noteEl.textContent = t("speedDisconnected");
@@ -1843,6 +1872,30 @@ async function jumpToErrorLogs() {
   await selectLogFileApi("verror");
 }
 
+async function dismissTopAlert(e) {
+  if (e && e.stopPropagation) e.stopPropagation();
+  const pill = document.getElementById("topAlertPill");
+  if (pill) pill.classList.remove("show");
+  statusData.latest_alert = null;
+  try {
+    await fetch("/api/alerts/clear", { method: "POST" });
+  } catch (err) {}
+}
+
+async function resetLogView() {
+  const filter = document.getElementById("filterInput");
+  const proto = document.getElementById("protoFilter");
+  const lvl = document.getElementById("levelFilter");
+  const domCb = document.getElementById("domainOnly");
+  const dedupCb = document.getElementById("dedupMode");
+  if (filter) filter.value = "";
+  if (proto) proto.value = "ALL";
+  if (lvl) lvl.value = "ALL";
+  if (domCb) domCb.checked = true;
+  if (dedupCb) dedupCb.checked = true;
+  await selectLogFileApi("auto");
+}
+
 function updatePauseScrollButton() {
   const btn = document.getElementById("pauseScrollBtn");
   if (!btn) return;
@@ -1901,8 +1954,11 @@ function getFilteredLogRows() {
       const out = String(x.outbound || "").toLowerCase();
       if (levelSel === "raw") {
         if (isParsed) return false;
-      } else if (levelSel === "error" || levelSel === "warn") {
-        if (lvl !== levelSel) return false;
+      } else if (levelSel === "error") {
+        if (lvl !== "error") return false;
+        if (String(x.raw || "").toLowerCase().includes("find local process name")) return false;
+      } else if (levelSel === "warn") {
+        if (lvl !== "warn") return false;
       } else {
         if (!out.includes(levelSel)) return false;
       }

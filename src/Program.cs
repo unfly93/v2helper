@@ -1658,6 +1658,11 @@ internal static class Program
         app.MapGet("/api/config", () => Results.Json(state.ConfigDto()));
         app.MapGet("/api/stats", () => Results.Json(state.XrayStats.ToDto()));
         app.MapGet("/api/alerts", () => Results.Json(new { alerts = state.AlertService.GetRecentAlerts() }));
+        app.MapPost("/api/alerts/clear", () =>
+        {
+            state.AlertService.ClearAlerts();
+            return Results.Json(new { ok = true });
+        });
         app.MapGet("/api/latency", () => Results.Json(state.LatencyProbe.ToDto()));
         app.MapPost("/api/latency/test", () =>
         {
@@ -2064,6 +2069,15 @@ internal static class Program
                         ToolTipIcon.Warning);
                 }
                 catch { }
+            }, null);
+        };
+
+        state.AlertService.AlertsCleared += () =>
+        {
+            uiSync.Post(_ =>
+            {
+                if (Volatile.Read(ref shuttingDown) == 1) return;
+                UpdateRecentAlertMenuItem();
             }, null);
         };
 
