@@ -14,7 +14,8 @@ public record NodeLatencyEntry(
     [property: JsonPropertyName("index_id")] string IndexId,
     [property: JsonPropertyName("latency_ms")] int? LatencyMs,
     [property: JsonPropertyName("status")] string Status,
-    [property: JsonPropertyName("updated_at_ms")] long UpdatedAtMs);
+    [property: JsonPropertyName("updated_at_ms")] long UpdatedAtMs,
+    [property: JsonPropertyName("source")] string Source = "probe");
 
 internal sealed record FullNodeProfile(
     string IndexId,
@@ -70,10 +71,38 @@ public sealed class LatencyProbeService
         return _cache.TryGetValue(indexId, out var entry) ? entry : null;
     }
 
+    public void SeedFromV2RayNDelays(IEnumerable<V2NodeInfo> nodes)
+    {
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        foreach (var node in nodes)
+        {
+            if (string.IsNullOrWhiteSpace(node.IndexId) || node.DbDelayMs is not > 0)
+                continue;
+
+            int delayMs = node.DbDelayMs.Value;
+            _cache.AddOrUpdate(
+                node.IndexId,
+                _ => new NodeLatencyEntry(node.IndexId, delayMs, "ok", nowMs, "v2rayn"),
+                (_, existing) =>
+                {
+                    if (string.Equals(existing.Source, "probe", StringComparison.OrdinalIgnoreCase))
+                        return existing;
+                    if (existing.LatencyMs == delayMs &&
+                        string.Equals(existing.Status, "ok", StringComparison.OrdinalIgnoreCase))
+                        return existing;
+                    return new NodeLatencyEntry(node.IndexId, delayMs, "ok", nowMs, "v2rayn");
+                });
+        }
+    }
+
     public string FormatTraySuffix(string indexId)
     {
         var entry = GetEntry(indexId);
         if (entry == null) return "";
+
+        bool isHistory = string.Equals(entry.Source, "v2rayn", StringComparison.OrdinalIgnoreCase);
+        if (isHistory && string.Equals(entry.Status, "ok", StringComparison.OrdinalIgnoreCase) && entry.LatencyMs.HasValue)
+            return $" [{entry.LatencyMs.Value}ms]";
 
         bool stale = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - entry.UpdatedAtMs) >= StaleThresholdMs;
         if (string.Equals(entry.Status, "ok", StringComparison.OrdinalIgnoreCase) && entry.LatencyMs.HasValue)
@@ -133,7 +162,7 @@ public sealed class LatencyProbeService
             if (string.IsNullOrWhiteSpace(v2raynDir) || !Directory.Exists(v2raynDir))
                 return;
 
-            string pingUrl = ReadPingUrl(v2raynDir);
+            string pingUrl = DefaultPingUrl;
             var (currentId, profiles) = LoadProfiles(v2raynDir);
             if (profiles.Count == 0)
                 return;
@@ -154,112 +183,140 @@ public sealed class LatencyProbeService
                 !string.IsNullOrEmpty(currentId) &&
                 p.IndexId.Equals(currentId, StringComparison.OrdinalIgnoreCase));
 
-            var otherNodes = targets
-                .Where(p => activeNode == null || !p.IndexId.Equals(activeNode.IndexId, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-
             using var gate = new SemaphoreSlim(MaxConcurrency, MaxConcurrency);
             var tasks = new List<Task>();
+            string xrayExe = Path.Combine(v2raynDir, "bin", "xray", "xray.exe");
+            bool hasXray = File.Exists(xrayExe);
 
-            if (activeNode != null)
+            if (hasXray)
             {
-                tasks.Add(RunSingleProbeAsync(activeNode.IndexId, proxyHost, proxyPort, pingUrl, gate, ct));
-            }
-
-            if (otherNodes.Count > 0)
-            {
-                string xrayExe = Path.Combine(v2raynDir, "bin", "xray", "xray.exe");
-                if (File.Exists(xrayExe))
+                var mappings = new List<(FullNodeProfile Profile, int Port, JsonObject Outbound)>();
+                var listeners = new List<TcpListener>();
+                try
                 {
-                    var mappings = new List<(FullNodeProfile Profile, int Port, JsonObject Outbound)>();
-                    var listeners = new List<TcpListener>();
-                    try
+                    foreach (var profile in targets)
                     {
-                        foreach (var profile in otherNodes)
+                        var outbound = BuildXrayOutbound(profile);
+                        if (outbound == null)
                         {
-                            var outbound = BuildXrayOutbound(profile);
-                            if (outbound == null)
+                            if (activeNode != null && profile.IndexId.Equals(activeNode.IndexId, StringComparison.OrdinalIgnoreCase))
                             {
-                                RecordResult(profile.IndexId, null, "error");
-                                continue;
-                            }
-
-                            var listener = new TcpListener(IPAddress.Loopback, 0);
-                            listener.Start();
-                            int localPort = ((IPEndPoint)listener.LocalEndpoint).Port;
-                            listeners.Add(listener);
-                            mappings.Add((profile, localPort, outbound));
-                        }
-                    }
-                    finally
-                    {
-                        foreach (var l in listeners)
-                        {
-                            try { l.Stop(); } catch { }
-                        }
-                    }
-
-                    if (mappings.Count > 0)
-                    {
-                        tmpCfgPath = Path.Combine(Path.GetTempPath(), $"v2helper_ping_{Environment.ProcessId}_{Guid.NewGuid():N}.json");
-                        string cfgJson = BuildTempXrayConfigJson(mappings);
-                        await File.WriteAllTextAsync(tmpCfgPath, cfgJson, new UTF8Encoding(false), ct);
-
-                        var psi = new ProcessStartInfo(xrayExe)
-                        {
-                            UseShellExecute = false,
-                            CreateNoWindow = true,
-                            RedirectStandardOutput = true,
-                            RedirectStandardError = true,
-                            WorkingDirectory = Path.GetDirectoryName(xrayExe) ?? v2raynDir
-                        };
-                        psi.ArgumentList.Add("run");
-                        psi.ArgumentList.Add("-c");
-                        psi.ArgumentList.Add(tmpCfgPath);
-
-                        tempXray = Process.Start(psi);
-                        if (tempXray != null)
-                        {
-                            var stderrLines = new List<string>();
-                            var errLock = new object();
-                            void CaptureLine(string? data)
-                            {
-                                if (string.IsNullOrWhiteSpace(data)) return;
-                                lock (errLock)
-                                {
-                                    if (stderrLines.Count < 20) stderrLines.Add(data.Trim());
-                                }
-                            }
-                            tempXray.OutputDataReceived += (_, e) => CaptureLine(e.Data);
-                            tempXray.ErrorDataReceived += (_, e) => CaptureLine(e.Data);
-                            tempXray.BeginOutputReadLine();
-                            tempXray.BeginErrorReadLine();
-
-                            bool ready = await WaitPortReadyAsync(mappings[0].Port, tempXray, 2500, ct);
-                            if (ready)
-                            {
-                                _lastProbeError = "";
-                                foreach (var m in mappings)
-                                {
-                                    tasks.Add(RunSingleProbeAsync(m.Profile.IndexId, "127.0.0.1", m.Port, pingUrl, gate, ct));
-                                }
+                                tasks.Add(RunSingleProbeAsync(profile.IndexId, proxyHost, proxyPort, pingUrl, gate, ct));
                             }
                             else
                             {
-                                string detail;
-                                lock (errLock) detail = string.Join(" | ", stderrLines);
-                                _lastProbeError = string.IsNullOrEmpty(detail)
-                                    ? $"temp xray port {mappings[0].Port} not ready (exited={tempXray.HasExited})"
-                                    : detail;
-                                Trace.WriteLine($"[LatencyProbe] {_lastProbeError}");
-                                foreach (var m in mappings)
-                                {
-                                    RecordResult(m.Profile.IndexId, null, "error");
-                                }
+                                string reason = $"unsupported node configType={profile.ConfigType} ({profile.Remarks})";
+                                if (string.IsNullOrEmpty(_lastProbeError))
+                                    _lastProbeError = reason;
+                                Trace.WriteLine($"[LatencyProbe] {reason}");
+                                RecordResult(profile.IndexId, null, "error");
+                            }
+                            continue;
+                        }
+
+                        var listener = new TcpListener(IPAddress.Loopback, 0);
+                        listener.Start();
+                        int localPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+                        listeners.Add(listener);
+                        mappings.Add((profile, localPort, outbound));
+                    }
+                }
+                finally
+                {
+                    foreach (var l in listeners)
+                    {
+                        try { l.Stop(); } catch { }
+                    }
+                }
+
+                if (mappings.Count > 0)
+                {
+                    tmpCfgPath = Path.Combine(Path.GetTempPath(), $"v2helper_ping_{Environment.ProcessId}_{Guid.NewGuid():N}.json");
+                    string cfgJson = BuildTempXrayConfigJson(mappings);
+                    await File.WriteAllTextAsync(tmpCfgPath, cfgJson, new UTF8Encoding(false), ct);
+
+                    var psi = new ProcessStartInfo(xrayExe)
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        WorkingDirectory = Path.GetDirectoryName(xrayExe) ?? v2raynDir
+                    };
+                    psi.ArgumentList.Add("run");
+                    psi.ArgumentList.Add("-c");
+                    psi.ArgumentList.Add(tmpCfgPath);
+
+                    tempXray = Process.Start(psi);
+                    if (tempXray != null)
+                    {
+                        var stderrLines = new List<string>();
+                        var errLock = new object();
+                        void CaptureLine(string? data)
+                        {
+                            if (string.IsNullOrWhiteSpace(data)) return;
+                            lock (errLock)
+                            {
+                                if (stderrLines.Count < 20) stderrLines.Add(data.Trim());
+                            }
+                        }
+                        tempXray.OutputDataReceived += (_, e) => CaptureLine(e.Data);
+                        tempXray.ErrorDataReceived += (_, e) => CaptureLine(e.Data);
+                        tempXray.BeginOutputReadLine();
+                        tempXray.BeginErrorReadLine();
+
+                        bool readyFirst = await WaitPortReadyAsync(mappings[0].Port, tempXray, 2500, ct);
+                        bool readyLast = readyFirst && (mappings.Count == 1 || await WaitPortReadyAsync(mappings[^1].Port, tempXray, 2500, ct));
+                        if (readyFirst && readyLast)
+                        {
+                            _lastProbeError = "";
+                            foreach (var m in mappings)
+                            {
+                                tasks.Add(RunSingleProbeAsync(m.Profile.IndexId, "127.0.0.1", m.Port, pingUrl, gate, ct));
+                            }
+                        }
+                        else
+                        {
+                            string detail;
+                            lock (errLock) detail = string.Join(" | ", stderrLines);
+                            _lastProbeError = string.IsNullOrEmpty(detail)
+                                ? $"temp xray ports not ready (first={mappings[0].Port}, last={mappings[^1].Port}, exited={tempXray.HasExited})"
+                                : detail;
+                            Trace.WriteLine($"[LatencyProbe] {_lastProbeError}");
+                            foreach (var m in mappings)
+                            {
+                                RecordResult(m.Profile.IndexId, null, "error");
                             }
                         }
                     }
+                    else
+                    {
+                        _lastProbeError = "failed to start temporary xray.exe process";
+                        Trace.WriteLine($"[LatencyProbe] {_lastProbeError}");
+                        foreach (var m in mappings)
+                        {
+                            RecordResult(m.Profile.IndexId, null, "error");
+                        }
+                    }
                 }
+            }
+            else if (activeNode != null)
+            {
+                _lastProbeError = $"xray.exe not found: {xrayExe}";
+                Trace.WriteLine($"[LatencyProbe] {_lastProbeError}");
+                tasks.Add(RunSingleProbeAsync(activeNode.IndexId, proxyHost, proxyPort, pingUrl, gate, ct));
+                foreach (var p in targets)
+                {
+                    if (!p.IndexId.Equals(activeNode.IndexId, StringComparison.OrdinalIgnoreCase))
+                        RecordResult(p.IndexId, null, "error");
+                }
+            }
+            else
+            {
+                _lastProbeError = $"xray.exe not found: {xrayExe}";
+                Trace.WriteLine($"[LatencyProbe] {_lastProbeError}");
+                foreach (var p in targets)
+                    RecordResult(p.IndexId, null, "error");
             }
 
             if (tasks.Count > 0)
@@ -304,6 +361,7 @@ public sealed class LatencyProbeService
                 latency_ms = x.LatencyMs,
                 status = x.Status,
                 updated_at_ms = x.UpdatedAtMs,
+                source = x.Source,
                 stale = (nowMs - x.UpdatedAtMs) >= StaleThresholdMs
             })
             .ToList();
@@ -319,13 +377,14 @@ public sealed class LatencyProbeService
         };
     }
 
-    private void RecordResult(string indexId, int? latencyMs, string status)
+    private void RecordResult(string indexId, int? latencyMs, string status, string source = "probe")
     {
         _cache[indexId] = new NodeLatencyEntry(
             indexId,
             latencyMs,
             status,
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            source);
         Interlocked.Increment(ref _doneCount);
         LatencyUpdated?.Invoke();
     }
@@ -347,53 +406,63 @@ public sealed class LatencyProbeService
                 UseProxy = true,
                 AllowAutoRedirect = false,
                 UseCookies = false,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(1),
                 ConnectTimeout = TimeSpan.FromMilliseconds(PerNodeTimeoutMs)
             };
             using var http = new HttpClient(handler)
             {
                 Timeout = TimeSpan.FromMilliseconds(PerNodeTimeoutMs)
             };
-            // 计时器仅测量 HTTP 请求本身，不包含临时 xray 进程启动与端口等待；
-            // 首包结束后先显式消费响应体并释放连接回连接池，再在同一 keep-alive 连接上测稳态 HTTP 204 RTT（对齐 v2rayN 口径）。
-            int measuredMs;
+
+            // 第 1 次请求仅用于预热（建立代理通道与远端 TLS 握手），不计入最终延迟；
+            // 失败或超时直接判定超时，不再发第 2 次。
             {
                 using var req1 = new HttpRequestMessage(HttpMethod.Get, pingUrl);
                 req1.Headers.TryAddWithoutValidation("User-Agent", "v2helper/1.0");
-                var sw1 = Stopwatch.StartNew();
                 using var resp1 = await http.SendAsync(req1, HttpCompletionOption.ResponseHeadersRead, ct);
-                sw1.Stop();
 
                 int code1 = (int)resp1.StatusCode;
+                try { await resp1.Content.ReadAsByteArrayAsync(ct); } catch { }
                 if (code1 < 200 || code1 >= 400)
                 {
-                    RecordResult(indexId, null, "error");
+                    RecordResult(indexId, null, "timeout");
                     return;
                 }
-                measuredMs = Math.Max(1, (int)sw1.ElapsedMilliseconds);
-                try { await resp1.Content.ReadAsByteArrayAsync(ct); } catch { }
             }
 
-            try
-            {
-                using var req2 = new HttpRequestMessage(HttpMethod.Get, pingUrl);
-                req2.Headers.TryAddWithoutValidation("User-Agent", "v2helper/1.0");
-                var sw2 = Stopwatch.StartNew();
-                using var resp2 = await http.SendAsync(req2, HttpCompletionOption.ResponseHeadersRead, ct);
-                sw2.Stop();
-                int code2 = (int)resp2.StatusCode;
-                if (code2 >= 200 && code2 < 400)
-                    measuredMs = Math.Max(1, (int)sw2.ElapsedMilliseconds);
-                try { await resp2.Content.ReadAsByteArrayAsync(ct); } catch { }
-            }
-            catch { }
+            // 第 2 次请求正式计时：复用 keep-alive 连接，显式携带 Connection: close，
+            // 并正常排空响应体走四次挥手关闭，避免触发 RST / wsarecv 日志刷屏。
+            using var req2 = new HttpRequestMessage(HttpMethod.Get, pingUrl);
+            req2.Headers.TryAddWithoutValidation("User-Agent", "v2helper/1.0");
+            req2.Headers.ConnectionClose = true;
+            var sw = Stopwatch.StartNew();
+            using var resp2 = await http.SendAsync(req2, HttpCompletionOption.ResponseHeadersRead, ct);
+            sw.Stop();
 
-            RecordResult(indexId, measuredMs, "ok");
+            int code2 = (int)resp2.StatusCode;
+            try { await resp2.Content.ReadAsByteArrayAsync(ct); } catch { }
+            if (code2 >= 200 && code2 < 400)
+                RecordResult(indexId, Math.Max(1, (int)sw.ElapsedMilliseconds), "ok");
+            else
+                RecordResult(indexId, null, "timeout");
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             RecordResult(indexId, null, "timeout");
         }
         catch (TimeoutException)
+        {
+            RecordResult(indexId, null, "timeout");
+        }
+        catch (HttpRequestException)
+        {
+            RecordResult(indexId, null, "timeout");
+        }
+        catch (IOException)
+        {
+            RecordResult(indexId, null, "timeout");
+        }
+        catch (SocketException)
         {
             RecordResult(indexId, null, "timeout");
         }
@@ -429,26 +498,6 @@ public sealed class LatencyProbeService
             }
         }
         return false;
-    }
-
-    private static string ReadPingUrl(string v2raynDir)
-    {
-        // 优先使用纯 HTTP 204 接口，避免冷连接多轮 TLS 握手导致延迟虚高（对齐 v2rayN 真延迟口径）
-        string cfgPath = Path.Combine(v2raynDir, "guiConfigs", "guiNConfig.json");
-        if (!File.Exists(cfgPath)) return DefaultPingUrl;
-        try
-        {
-            var root = JsonNode.Parse(File.ReadAllText(cfgPath, Encoding.UTF8)) as JsonObject;
-            var speed = (root?["SpeedTestItem"] ?? root?["speedTestItem"]) as JsonObject;
-            string? url = (speed?["SpeedPingTestUrl"] ?? speed?["speedPingTestUrl"])?.GetValue<string>()?.Trim();
-            if (!string.IsNullOrWhiteSpace(url) &&
-                url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
-            {
-                return url;
-            }
-        }
-        catch { }
-        return DefaultPingUrl;
     }
 
     private static (string CurrentId, List<FullNodeProfile> Profiles) LoadProfiles(string v2raynDir)
@@ -579,10 +628,11 @@ public sealed class LatencyProbeService
         var outbounds = new JsonArray();
         var rules = new JsonArray();
 
-        foreach (var (_, port, outbound) in mappings)
+        for (int i = 0; i < mappings.Count; i++)
         {
-            string inTag = $"mixed{port}";
-            string outTag = $"proxy{port}";
+            var (_, port, outbound) = mappings[i];
+            string inTag = $"probe-in-{i}";
+            string outTag = $"probe-out-{i}";
             outbound["tag"] = outTag;
 
             inbounds.Add(new JsonObject
@@ -590,12 +640,8 @@ public sealed class LatencyProbeService
                 ["tag"] = inTag,
                 ["port"] = port,
                 ["listen"] = "127.0.0.1",
-                ["protocol"] = "mixed",
-                ["settings"] = new JsonObject
-                {
-                    ["auth"] = "noauth",
-                    ["udp"] = true
-                }
+                ["protocol"] = "http",
+                ["settings"] = new JsonObject()
             });
 
             outbounds.Add(outbound);
@@ -618,7 +664,7 @@ public sealed class LatencyProbeService
         {
             ["log"] = new JsonObject
             {
-                ["loglevel"] = "none"
+                ["loglevel"] = "error"
             },
             ["inbounds"] = inbounds,
             ["outbounds"] = outbounds,
@@ -706,8 +752,17 @@ public sealed class LatencyProbeService
         {
             ["serverName"] = string.IsNullOrWhiteSpace(p.Sni) ? p.Address : p.Sni
         };
+        if (!string.IsNullOrWhiteSpace(p.Fingerprint))
+            tls["fingerprint"] = p.Fingerprint;
         if (allowInsecure)
             tls["allowInsecure"] = true;
+        if (!string.IsNullOrWhiteSpace(p.Alpn))
+        {
+            var alpns = new JsonArray();
+            foreach (var a in p.Alpn.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                alpns.Add(a);
+            if (alpns.Count > 0) tls["alpn"] = alpns;
+        }
 
         var hy = new JsonObject
         {
@@ -936,11 +991,12 @@ public sealed class LatencyProbeService
             };
             if (!string.IsNullOrWhiteSpace(reqHost))
                 xhttp["host"] = reqHost;
-            if (!string.IsNullOrWhiteSpace(p.Extra))
+            string xhttpExtra = !string.IsNullOrWhiteSpace(p.Extra) ? p.Extra : GetJsonStr(tr, "XhttpExtra");
+            if (!string.IsNullOrWhiteSpace(xhttpExtra))
             {
                 try
                 {
-                    var ex = JsonNode.Parse(p.Extra);
+                    var ex = JsonNode.Parse(xhttpExtra);
                     if (ex != null) xhttp["extra"] = ex;
                 }
                 catch { }

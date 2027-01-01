@@ -59,10 +59,15 @@ public sealed class LogAlertService
         return false;
     }
 
+    private static bool IsExplicitInfoOrDebug(string line) =>
+        ContainsAny(line, "[Info]", "[Debug]", "-INFO", "-DEBUG") &&
+        !ContainsAny(line, "[Error]", "[Fatal]", "-ERROR", "-FATAL");
+
     public static string ClassifyLevel(string line)
     {
         if (string.IsNullOrWhiteSpace(line)) return "info";
         if (IsIgnoredNoise(line)) return "noise";
+        if (IsExplicitInfoOrDebug(line)) return "info";
 
         if (ContainsAny(line,
                 "[Error]", "-ERROR", "-FATAL", "[Fatal]",
@@ -98,6 +103,9 @@ public sealed class LogAlertService
 
         // 忽略已知无害噪音（如 Xray 进程规则找不到本地进程名 / NXDOMAIN 回退）
         if (IsIgnoredNoise(line)) return;
+
+        // [Info] / [Debug] 级别日志一律不触发托盘告警与顶部红条
+        if (IsExplicitInfoOrDebug(line)) return;
 
         // 忽略普通访问日志行
         if (line.Contains(" accepted ", StringComparison.OrdinalIgnoreCase) &&

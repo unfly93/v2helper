@@ -31,7 +31,8 @@ public record V2NodeInfo(
     string SubId,
     string SubRemarks,
     int SubSort,
-    int Sort);
+    int Sort,
+    int? DbDelayMs = null);
 
 public record V2RoutingInfo(
     string Id,
@@ -457,12 +458,31 @@ public static class SystemServices
                 }
                 catch { }
 
+                var exCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    using var exColCmd = con.CreateCommand();
+                    exColCmd.CommandText = "PRAGMA table_info(ProfileExItem)";
+                    using var ecr = exColCmd.ExecuteReader();
+                    while (ecr.Read())
+                    {
+                        if (!ecr.IsDBNull(1))
+                            exCols.Add(ecr.GetString(1));
+                    }
+                }
+                catch { }
+
+                bool hasExJoin = exCols.Count > 0 && exCols.Contains("indexId");
+                string sortExpr = hasExJoin && exCols.Contains("sort") ? "COALESCE(e.sort, 999999)" : "999999";
+                string delayExpr = hasExJoin && exCols.Contains("delay") ? "e.delay" : "NULL";
+                string joinClause = hasExJoin ? "LEFT JOIN ProfileExItem e ON p.indexId = e.indexId " : "";
+
                 using var cmd = con.CreateCommand();
                 cmd.CommandText =
-                    "SELECT p.indexId, p.remarks, p.subid, p.address, COALESCE(e.sort, 999999) " +
+                    $"SELECT p.indexId, p.remarks, p.subid, p.address, {sortExpr}, {delayExpr} " +
                     "FROM ProfileItem p " +
-                    "LEFT JOIN ProfileExItem e ON p.indexId = e.indexId " +
-                    "ORDER BY COALESCE(e.sort, 999999) ASC, p.remarks ASC";
+                    joinClause +
+                    $"ORDER BY {sortExpr} ASC, p.remarks ASC";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
@@ -472,9 +492,12 @@ public static class SystemServices
                     string subId = r.IsDBNull(2) ? "" : (r.GetValue(2)?.ToString()?.Trim() ?? "");
                     string addr = r.IsDBNull(3) ? "" : (r.GetValue(3)?.ToString()?.Trim() ?? "");
                     int sortVal = !r.IsDBNull(4) && int.TryParse(r.GetValue(4)?.ToString(), out var nv) ? nv : 999999;
+                    int? dbDelayMs = !r.IsDBNull(5) && int.TryParse(r.GetValue(5)?.ToString(), out var dv) && dv > 0
+                        ? dv
+                        : null;
                     string label = !string.IsNullOrEmpty(rem) ? rem : (!string.IsNullOrEmpty(addr) ? addr : idxId);
                     var (subName, subSort) = subs.TryGetValue(subId, out var s) ? s : ("", 999999);
-                    nodes.Add(new V2NodeInfo(idxId, label, subId, subName, subSort, sortVal));
+                    nodes.Add(new V2NodeInfo(idxId, label, subId, subName, subSort, sortVal, dbDelayMs));
                 }
             }
 

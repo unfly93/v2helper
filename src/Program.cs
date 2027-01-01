@@ -2082,6 +2082,7 @@ internal static class Program
             nodeMenuItems.Clear();
 
             var (currentId, nodes) = SystemServices.ListV2RayNNodes(state.ResolveV2RayNDir());
+            state.LatencyProbe.SeedFromV2RayNDelays(nodes);
             lastNodeIds = nodes.Select(n => n.IndexId).ToList();
             var toInsert = new List<ToolStripItem>();
 
